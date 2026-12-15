@@ -1,8 +1,11 @@
 """Unit tests for the BigLawBench verifier (blb-core rubric scorer + blb-spa 29-field scorer)."""
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1] / "src" / "biglawbench"
 TESTS_DIR = ROOT / "task-template" / "tests"
@@ -225,3 +228,168 @@ def test_all_generated_tasks_if_present():
         gt = json.loads(f.read_text())
         score, results = judge.score_spa(gt, gt)
         assert score == 1.0 and len(results) == 29
+
+
+def test_spa_incomplete_or_invalid_verdicts_retry_and_fail(monkeypatch):
+    monkeypatch.setattr(judge.time, "sleep", lambda _s: None)
+    gt = _sample_spa_gt()
+    pred = json.loads(json.dumps(gt))
+    pred["transfer_taxes"] = "Buyer and Seller share all transfer taxes 50/50."
+    pred["fees_and_expenses"] = "Buyer pays all seller transaction costs."
+
+    invalid_verdicts = [
+        {"fields": {}},
+        {"fields": {"transfer_taxes": True}},  # missing fees_and_expenses
+        {"fields": {"transfer_taxes": True, "fees_and_expenses": False, "extra_field": True}},
+        {"fields": {"transfer_taxes": "true", "fees_and_expenses": False}},
+        {"fields": {"transfer_taxes": 1, "fees_and_expenses": False}},
+        {"fields": {"transfer_taxes": None, "fees_and_expenses": False}},
+    ]
+    for bad_verdict in invalid_verdicts:
+        calls = 0
+
+        def bad_judge(_prompt, _v=bad_verdict):
+            nonlocal calls
+            calls += 1
+            return _v
+
+        with pytest.raises(RuntimeError, match="judge unavailable"):
+            judge.score_spa(gt, pred, judge=bad_judge)
+        assert calls == 16
+
+    # Retry recovery: attempt 1 returns empty fields, attempt 2 returns complete boolean dict
+    attempts = 0
+
+    def recovering_judge(_prompt):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return {"fields": {}}
+        return {"fields": {"transfer_taxes": True, "fees_and_expenses": False}}
+
+    score, results = judge.score_spa(gt, pred, judge=recovering_judge)
+    assert attempts == 2
+    assert results["transfer_taxes"] is True
+    assert results["fees_and_expenses"] is False
+    assert abs(score - (28 / 29)) < 1e-9
+
+
+def test_spa_and_core_main_judge_failure_writes_no_reward(tmp_path, monkeypatch):
+    monkeypatch.setattr(judge.time, "sleep", lambda _s: None)
+
+    # SPA mode: empty fields and raised exception both exit 1 without writing reward.txt
+    gt = _sample_spa_gt()
+    pred = json.loads(json.dumps(gt))
+    pred["transfer_taxes"] = "Split 50/50."
+    gt_p = tmp_path / "gt.json"
+    ans_p = tmp_path / "answer.json"
+    gt_p.write_text(json.dumps(gt))
+    ans_p.write_text(json.dumps(pred))
+
+    for idx, bad_judge in enumerate(
+        [
+            lambda _p: {"fields": {}},
+            lambda _p: (_ for _ in ()).throw(RuntimeError("gateway down")),
+        ]
+    ):
+        out_p = tmp_path / f"spa_reward_{idx}.txt"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["judge.py", "--mode", "spa", "--ground-truth", str(gt_p), "--answer", str(ans_p), "--out", str(out_p)],
+        )
+        assert judge.main(judge=bad_judge) == 1
+        assert not out_p.exists()
+
+    # Core mode: raised exception and incomplete criteria/negatives exit 1 without writing reward.txt
+    rubric_p = tmp_path / "rubric.md"
+    core_ans_p = tmp_path / "answer.md"
+    rubric_p.write_text(RUBRIC)
+    core_ans_p.write_text("Background. X and Y.")
+
+    bad_core_judges = [
+        lambda _p: (_ for _ in ()).throw(RuntimeError("gateway down")),
+        lambda _p: {"criteria": {"p1": True}, "negatives": {"n1": 0, "n2": 0}},
+        lambda _p: {"criteria": {"p1": True, "p2": True, "p3": True}, "negatives": {"n1": 0}},
+        lambda _p: {"criteria": {"p1": 1, "p2": True, "p3": True}, "negatives": {"n1": 0, "n2": 0}},
+        lambda _p: {"criteria": {"p1": True, "p2": True, "p3": True}, "negatives": {"n1": "bad", "n2": 0}},
+    ]
+    for idx, bad_judge in enumerate(bad_core_judges):
+        out_p = tmp_path / f"core_reward_{idx}.txt"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["judge.py", "--mode", "core", "--rubric", str(rubric_p), "--answer", str(core_ans_p), "--out", str(out_p)],
+        )
+        assert judge.main(judge=bad_judge) == 1
+        assert not out_p.exists()
+
+
+def test_test_sh_preserves_judge_failure_without_writing_reward(tmp_path):
+    core_test_sh = (TESTS_DIR / "test.sh").read_text(encoding="utf-8")
+
+    spa_out_dir = tmp_path / "spa_generated"
+    sample_row = {
+        "_kind": "spa",
+        "_index": 1,
+        "_id": "blb-spa-001",
+        "Documents": "Example.pdf",
+        "Effective Date": "2021-03-08",
+        "Purchaser (Name + entity type)": "Acme Corp. (Delaware corporation)",
+        "Seller (name + entity)": "Seller Corp.",
+        "Company (Name, jurisdiction and entity type)": "Target LLC (California limited liability company)",
+        "Base Purchase Price": "$10,000,000",
+        "Price Per Share": "N/A",
+        "Number of Shares": "1000",
+        "Closing Deliverables List": "Share Certificates",
+        "Post-Closing Payments Adjustments": "N/A",
+        "Shares Outstanding": "1000",
+        "Pro Forma Ownership Percentage": "100%",
+        "List of Other Transaction Agreements": "N/A",
+        "Indemnification by Buyer Survival Period": "12 months",
+        "Indemnification by Buyer Liability Cap": "$1M",
+        "Indemnification by Buyer Basket": "$100K",
+        "Indemnification by Seller or Company Survival Period": "12 months",
+        "Indemnification by Seller or Company  Liability Cap": "$1M",
+        "Indemnification by Seller or Company  Basket": "$100K",
+        "Conditions Precedent to Closing Transaction": "Mutual:\nHSR expired",
+        "Governing Law": "Delaware",
+        "Dispute Resolution Jurisdiction": "Delaware courts",
+        "Termination Rights by Buyer": "Mutual consent",
+        "Termination Rights by Seller": "Mutual consent",
+        "Effect of Termination": "Void except survival",
+        "Transfer Taxes": "Split 50/50",
+        "Fees and Expenses": "Each pays own",
+        "Notices to Buyer": "Acme Corp.",
+        "Notices to Seller/Company": "Target LLC",
+    }
+    blb_adapter.BigLawBenchAdapter(spa_out_dir, overwrite=True)._generate_spa(sample_row, b"{}")
+    spa_test_sh = (spa_out_dir / "blb-spa-001" / "tests" / "test.sh").read_text(encoding="utf-8")
+
+    for name, script in [("core template test.sh", core_test_sh), ("generated spa test.sh", spa_test_sh)]:
+        assert "exec python3 /tests/judge.py" in script, name
+        assert "/logs/verifier/reward.txt" in script, name
+        assert "echo 0 > /logs/verifier/reward.txt" not in script, name
+        assert "status=$?" not in script, name
+
+        sandbox = tmp_path / name.replace(" ", "_")
+        (sandbox / "tests").mkdir(parents=True)
+        (sandbox / "app").mkdir(parents=True)
+        (sandbox / "logs" / "artifacts" / "app").mkdir(parents=True)
+        (sandbox / "tests" / "judge.py").write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+        (sandbox / "tests" / "rubric.md").write_text(RUBRIC, encoding="utf-8")
+        (sandbox / "tests" / "ground_truth.json").write_text("{}", encoding="utf-8")
+        (sandbox / "app" / "answer.md").write_text("answer", encoding="utf-8")
+        (sandbox / "app" / "answer.json").write_text("{}", encoding="utf-8")
+
+        rewritten = (
+            script.replace("/logs/verifier", str(sandbox / "logs" / "verifier"))
+            .replace("/logs/artifacts/app", str(sandbox / "logs" / "artifacts" / "app"))
+            .replace("/tests", str(sandbox / "tests"))
+            .replace("/app", str(sandbox / "app"))
+        )
+        run_script = sandbox / "run_test.sh"
+        run_script.write_text(rewritten, encoding="utf-8")
+        proc = subprocess.run(["bash", str(run_script)], capture_output=True, text=True)
+        assert proc.returncode == 1, name
+        assert not (sandbox / "logs" / "verifier" / "reward.txt").exists(), name

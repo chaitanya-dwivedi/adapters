@@ -52,7 +52,7 @@ Judge configuration is read from the environment via `[verifier.env]`:
 ```bash
 export JUDGE_API_KEY=...                          # required for core tasks and SPA semantic fallback
 export JUDGE_BASE_URL=https://api.openai.com/v1    # OpenAI-compatible endpoint (default shown)
-export JUDGE_MODEL=gpt-5-mini                     # default shown (configurable)
+export JUDGE_MODEL=gpt-5.4                        # default shown (matches parity judge; configurable)
 
 cd src/biglawbench
 uv run biglawbench --output-dir ../../datasets/biglawbench --overwrite
@@ -77,7 +77,7 @@ Flags:
 
 ## Comparison with Original Benchmark (Parity)
 
-Symmetric Scenario 2 parity passed across **3 full 16-task runs** per side (`96` total trials, `0` errors) using `codex@0.159.1` with `openai/gpt-5.4` (`reasoning_effort=low`) and `JUDGE_MODEL=gpt-5.4`:
+Symmetric Scenario 2 parity passed across **3 full 16-task runs** per side (`96` total trials, `0` errors) on **Harbor 0.26.0** using `codex@0.159.1` with `openai/gpt-5.4` (`reasoning_effort=low`; exact un-dated model ID exposed by the endpoint and logged in the parity sessions) and `JUDGE_MODEL=gpt-5.4`:
 - **Original runs (`parity_runner.py`):** `[0.6153, 0.5854, 0.6042]` → **`0.6016 ± 0.0087`**
 - **Harbor runs (`harbor run`):** `[0.6062, 0.6154, 0.6637]` → **`0.6284 ± 0.0178`** (`$14.78` Harbor-side agent cost; run-score ranges `[0.5854, 0.6153]` vs `[0.6062, 0.6637]` overlap cleanly per `ADP-PARITY`).
 
@@ -100,13 +100,13 @@ JUDGE_MODEL=gpt-5.4 harbor run -y -p datasets/biglawbench \
 
 - Upstream has no `LICENSE` file and publishes only samples; PDFs/CSVs/schema are fetched at generation time and never committed. Confirm terms with Harvey before publishing generated datasets.
 - Upstream provides no judge prompt, judge model, or SPA scoring script; both `core` and `spa` verifiers are Harbor adapter implementations and should be documented as benchmark additions.
-- Endpoint note: `https://api.openai.com/v1` with `gpt-5-mini` is the default judge endpoint/model (override `JUDGE_BASE_URL` for any OpenAI-compatible gateway). The 3-run parity experiment used `JUDGE_MODEL=gpt-5.4`, and both `judge.py` and `parity_runner.py` retry judge calls up to 16 times to absorb transient HTTP 403/5xx gateway errors.
+- Endpoint note: `https://api.openai.com/v1` with `gpt-5.4` is the default judge endpoint/model (matching parity; override `JUDGE_BASE_URL` for any OpenAI-compatible gateway). Both `judge.py` and `parity_runner.py` strictly validate judge responses and retry up to 16 times to absorb transient HTTP 403/5xx gateway errors or incomplete verdicts, exiting non-zero without writing `reward.txt` if retries are exhausted. Core Oracle scores depend on the LLM judge (`16/16 = 1.000` on `gpt-5-mini`; post-refactor 2-task check on `gpt-5.4` scored `blb-spa-001 = 1.0000` and `blb-core-005 = 0.9643`).
 - Tasks `blb-core-049` and `blb-core-096` have no attached documents.
 - In `blb-workflows/spa/spa-samples.csv`, `Conditions Precedent to Closing Transaction` combines Mutual/Buyer/Seller sections into one column while `schema.json` separates `conditions_to_sellers_obligations` and `conditions_to_buyers_obligations`; the adapter splits the column deterministically into those two arrays so all 29 deal-point fields align with `schema.json`.
 
 ## Installation / Prerequisites
 
-- Docker Desktop, Harbor (`uv tool install harbor`), `uv sync` in `src/biglawbench`, network access to GitHub raw at generation time, and a `JUDGE_API_KEY`.
+- Docker Desktop, Harbor >= 0.26.0 (`uv tool install harbor`, verified on 0.26.0), `uv sync` in `src/biglawbench`, network access to GitHub raw at generation time, and a `JUDGE_API_KEY`.
 
 ## Troubleshooting
 
