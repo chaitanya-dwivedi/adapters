@@ -238,6 +238,10 @@ def test_spa_incomplete_or_invalid_verdicts_retry_and_fail(monkeypatch):
     pred["fees_and_expenses"] = "Buyer pays all seller transaction costs."
 
     invalid_verdicts = [
+        [],
+        None,
+        "ok",
+        42,
         {"fields": {}},
         {"fields": {"transfer_taxes": True}},  # missing fees_and_expenses
         {"fields": {"transfer_taxes": True, "fees_and_expenses": False, "extra_field": True}},
@@ -307,12 +311,28 @@ def test_spa_and_core_main_judge_failure_writes_no_reward(tmp_path, monkeypatch)
     rubric_p.write_text(RUBRIC)
     core_ans_p.write_text("Background. X and Y.")
 
+    full_criteria = {"p1": True, "p2": True, "p3": True}
+    full_negatives = {"n1": 0, "n2": 0}
     bad_core_judges = [
         lambda _p: (_ for _ in ()).throw(RuntimeError("gateway down")),
-        lambda _p: {"criteria": {"p1": True}, "negatives": {"n1": 0, "n2": 0}},
-        lambda _p: {"criteria": {"p1": True, "p2": True, "p3": True}, "negatives": {"n1": 0}},
-        lambda _p: {"criteria": {"p1": 1, "p2": True, "p3": True}, "negatives": {"n1": 0, "n2": 0}},
-        lambda _p: {"criteria": {"p1": True, "p2": True, "p3": True}, "negatives": {"n1": "bad", "n2": 0}},
+        lambda _p: [],
+        lambda _p: None,
+        lambda _p: "ok",
+        lambda _p: 42,
+        lambda _p: {"criteria": {"p1": True}, "negatives": full_negatives},
+        lambda _p: {"criteria": {**full_criteria, "p_extra": True}, "negatives": full_negatives},
+        lambda _p: {"criteria": full_criteria, "negatives": {"n1": 0}},
+        lambda _p: {"criteria": full_criteria, "negatives": {**full_negatives, "n_extra": 0}},
+        lambda _p: {"criteria": {"p1": 1, "p2": True, "p3": True}, "negatives": full_negatives},
+        lambda _p: {"criteria": full_criteria, "negatives": {"n1": 1.5, "n2": 0}},
+        lambda _p: {"criteria": full_criteria, "negatives": {"n1": -1, "n2": 0}},
+        lambda _p: {"criteria": full_criteria, "negatives": {"n1": True, "n2": 0}},
+        lambda _p: {"criteria": full_criteria, "negatives": {"n1": False, "n2": 0}},
+        lambda _p: {"criteria": full_criteria, "negatives": {"n1": float("nan"), "n2": 0}},
+        lambda _p: {"criteria": full_criteria, "negatives": {"n1": float("inf"), "n2": 0}},
+        lambda _p: {"criteria": full_criteria, "negatives": {"n1": float("-inf"), "n2": 0}},
+        lambda _p: {"criteria": full_criteria, "negatives": {"n1": "bad", "n2": 0}},
+        lambda _p: {"criteria": full_criteria, "negatives": {"n1": None, "n2": 0}},
     ]
     for idx, bad_judge in enumerate(bad_core_judges):
         out_p = tmp_path / f"core_reward_{idx}.txt"
@@ -323,6 +343,63 @@ def test_spa_and_core_main_judge_failure_writes_no_reward(tmp_path, monkeypatch)
         )
         assert judge.main(judge=bad_judge) == 1
         assert not out_p.exists()
+
+
+def test_missing_judge_api_key_fails_fast_without_retries_or_reward(tmp_path, monkeypatch):
+    monkeypatch.delenv("JUDGE_API_KEY", raising=False)
+    sleep_calls = []
+    monkeypatch.setattr(judge.time, "sleep", lambda s: sleep_calls.append(s))
+
+    # Core mode: single attempt, no sleep, exit 1, no reward.txt
+    rubric_p = tmp_path / "rubric.md"
+    core_ans_p = tmp_path / "answer.md"
+    core_out_p = tmp_path / "core_reward.txt"
+    rubric_p.write_text(RUBRIC)
+    core_ans_p.write_text("Background. X and Y.")
+
+    core_calls = 0
+
+    def counting_call_judge_core(prompt):
+        nonlocal core_calls
+        core_calls += 1
+        return judge.call_judge(prompt)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["judge.py", "--mode", "core", "--rubric", str(rubric_p), "--answer", str(core_ans_p), "--out", str(core_out_p)],
+    )
+    assert judge.main(judge=counting_call_judge_core) == 1
+    assert core_calls == 1
+    assert sleep_calls == []
+    assert not core_out_p.exists()
+
+    # SPA mode: single attempt, no sleep, exit 1, no reward.txt
+    gt = _sample_spa_gt()
+    pred = json.loads(json.dumps(gt))
+    pred["transfer_taxes"] = "Split 50/50."
+    gt_p = tmp_path / "gt.json"
+    spa_ans_p = tmp_path / "answer.json"
+    spa_out_p = tmp_path / "spa_reward.txt"
+    gt_p.write_text(json.dumps(gt))
+    spa_ans_p.write_text(json.dumps(pred))
+
+    spa_calls = 0
+
+    def counting_call_judge_spa(prompt):
+        nonlocal spa_calls
+        spa_calls += 1
+        return judge.call_judge(prompt)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["judge.py", "--mode", "spa", "--ground-truth", str(gt_p), "--answer", str(spa_ans_p), "--out", str(spa_out_p)],
+    )
+    assert judge.main(judge=counting_call_judge_spa) == 1
+    assert spa_calls == 1
+    assert sleep_calls == []
+    assert not spa_out_p.exists()
 
 
 def test_test_sh_preserves_judge_failure_without_writing_reward(tmp_path):
