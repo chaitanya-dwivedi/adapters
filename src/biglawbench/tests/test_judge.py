@@ -1,6 +1,7 @@
 """Unit tests for the BigLawBench verifier (blb-core rubric scorer + blb-spa 29-field scorer)."""
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -114,7 +115,7 @@ def test_spa_exact_and_normalized_no_judge():
     gt = _sample_spa_gt()
     pred = json.loads(json.dumps(gt))
     pred["effective_date"] = "03/08/2021"
-    pred["purchaser"] = {"name": "HealthEquity, Inc.", "entity_type": "Delaware corporation", "jurisdiction": "Delaware"}
+    pred["purchaser"] = {"name": "HealthEquity Inc", "entity_type": "Corporation", "jurisdiction": "delaware."}
     pred["price"]["base_purchase_price"] = "$50000000"
     pred["price"]["price_per_share"] = ""
     pred["closing_deliverables"] = ["- FIRPTA Certificate", "Share Certificates"]
@@ -126,6 +127,281 @@ def test_spa_exact_and_normalized_no_judge():
     score, results = judge.score_spa(gt, pred, judge=fail_if_called)
     assert score == 1.0
     assert all(results.values())
+
+
+def _find_generated_spa_gts() -> list[tuple[str, dict]]:
+    for ds_root in (
+        Path(__file__).resolve().parents[4] / "datasets" / "biglawbench",
+        Path(__file__).resolve().parents[3] / "datasets" / "biglawbench",
+    ):
+        if ds_root.is_dir():
+            paths = sorted(ds_root.glob("blb-spa-*/tests/ground_truth.json"))
+            if paths:
+                return [(p.parents[1].name, json.loads(p.read_text(encoding="utf-8"))) for p in paths]
+    return []
+
+
+def _format_party_positive_variant(party: dict, idx: int) -> dict:
+    na_variants = ["", "none", "N/A", None]
+    out = {}
+    for j, attr in enumerate(judge.PARTY_ATTRS):
+        val = party.get(attr)
+        if judge._is_na(val):
+            out[attr] = na_variants[(idx + j) % len(na_variants)]
+        elif attr == "name":
+            # Intra-attribute punctuation/case normalization only (preserves token boundaries and order)
+            out[attr] = re.sub(r"\.(?=\s|$)", "", val.replace(", ", " ")).upper()
+        elif attr == "entity_type":
+            out[attr] = f"  {val.upper()}.  "
+        else:
+            out[attr] = f"{val.lower()}."
+    return out
+
+
+def test_spa_party_positive_formatting_controls():
+    assert not hasattr(judge, "_party_tokens")
+
+    def fail_if_called(_prompt):
+        raise AssertionError("Judge should not be called on valid intra-attribute formatting variants")
+
+    gt = _sample_spa_gt()
+    gt["seller"] = {"name": "Pfizer, Inc.", "entity_type": "corporation", "jurisdiction": "Delaware"}
+    gt["company"] = {"name": "Stockholders on Schedule A", "entity_type": "N/A", "jurisdiction": "N/A"}
+
+    pred = json.loads(json.dumps(gt))
+    pred["purchaser"] = {"name": "HealthEquity Inc", "entity_type": "Corporation", "jurisdiction": "delaware."}
+    pred["seller"] = {"name": "Pfizer Inc.", "entity_type": "CORPORATION", "jurisdiction": "Delaware"}
+    pred["company"] = {"name": "stockholders on schedule a.", "entity_type": "", "jurisdiction": None}
+
+    score, results = judge.score_spa(gt, pred, judge=fail_if_called)
+    assert score == 1.0
+    assert all(results.values())
+
+    # Additional punctuation/order checks
+    assert judge._fields_match_deterministic(
+        "purchaser",
+        {"name": "AT&T Inc.", "entity_type": "corporation", "jurisdiction": "Delaware"},
+        {"name": "AT&T, Inc.", "entity_type": "Corporation", "jurisdiction": "DELAWARE"},
+    )
+    assert judge._fields_match_deterministic(
+        "company",
+        {"name": "Fort Effect Corp. d/b/a Luum", "entity_type": "Corporation", "jurisdiction": "Washington"},
+        {"name": "Fort Effect Corp d/b/a Luum", "entity_type": "corporation", "jurisdiction": "washington."},
+    )
+    assert not judge._fields_match_deterministic(
+        "seller",
+        {"name": "Pfizer, Inc.", "entity_type": "corporation", "jurisdiction": "Delaware"},
+        {"name": "Inc. Pfizer", "entity_type": "corporation", "jurisdiction": "Delaware"},
+    )
+
+    # All 10 generated SPA tasks (when present in workspace)
+    generated = _find_generated_spa_gts()
+    for idx, (tid, task_gt) in enumerate(generated):
+        task_pred = json.loads(json.dumps(task_gt))
+        for field_idx, pf in enumerate(("purchaser", "seller", "company")):
+            task_pred[pf] = _format_party_positive_variant(task_gt[pf], idx + field_idx)
+        task_score, task_results = judge.score_spa(task_gt, task_pred, judge=fail_if_called)
+        assert task_score == 1.0, tid
+        assert all(task_results.values()), tid
+
+
+def test_spa_party_cross_field_swap_deterministic_false():
+    def fail_if_called(_prompt):
+        raise AssertionError("Judge should not be called for deterministic cross-field party swaps")
+
+    gt = _sample_spa_gt()
+    # Include an N/A jurisdiction + entity_type party (mirrors blb-spa-008/010)
+    gt["seller"] = {"name": "Pfizer, Inc.", "entity_type": "corporation", "jurisdiction": "Delaware"}
+    gt["company"] = {"name": "Stockholders on Schedule A", "entity_type": "N/A", "jurisdiction": "N/A"}
+
+    # 1) name <-> jurisdiction on all 3 parties (including N/A jurisdiction)
+    pred_nj = json.loads(json.dumps(gt))
+    for pf in ("purchaser", "seller", "company"):
+        p = pred_nj[pf]
+        p["name"], p["jurisdiction"] = p["jurisdiction"], p["name"]
+    score, results = judge.score_spa(gt, pred_nj, judge=fail_if_called)
+    assert abs(score - (26 / 29)) < 1e-9
+    assert results["purchaser"] is False
+    assert results["seller"] is False
+    assert results["company"] is False
+
+    # 2) name <-> entity_type on all 3 parties
+    pred_ne = json.loads(json.dumps(gt))
+    for pf in ("purchaser", "seller", "company"):
+        p = pred_ne[pf]
+        p["name"], p["entity_type"] = p["entity_type"], p["name"]
+    score, results = judge.score_spa(gt, pred_ne, judge=fail_if_called)
+    assert abs(score - (26 / 29)) < 1e-9
+    assert not results["purchaser"] and not results["seller"] and not results["company"]
+
+    # 3) entity_type <-> jurisdiction: distinct attrs fail deterministically; N/A <-> N/A is a no-op match
+    pred_ej = json.loads(json.dumps(gt))
+    for pf in ("purchaser", "seller", "company"):
+        p = pred_ej[pf]
+        p["entity_type"], p["jurisdiction"] = p["jurisdiction"], p["entity_type"]
+    score, results = judge.score_spa(gt, pred_ej, judge=fail_if_called)
+    assert abs(score - (27 / 29)) < 1e-9
+    assert results["purchaser"] is False
+    assert results["seller"] is False
+    assert results["company"] is True
+
+    # 4) Left and right 3-cycle rotations
+    for direction in ("left", "right"):
+        pred_rot = json.loads(json.dumps(gt))
+        for pf in ("purchaser", "seller", "company"):
+            p = gt[pf]
+            if direction == "left":
+                pred_rot[pf] = {
+                    "name": p["entity_type"],
+                    "entity_type": p["jurisdiction"],
+                    "jurisdiction": p["name"],
+                }
+            else:
+                pred_rot[pf] = {
+                    "name": p["jurisdiction"],
+                    "entity_type": p["name"],
+                    "jurisdiction": p["entity_type"],
+                }
+        score, results = judge.score_spa(gt, pred_rot, judge=fail_if_called)
+        assert abs(score - (26 / 29)) < 1e-9, direction
+        assert not results["purchaser"] and not results["seller"] and not results["company"]
+
+    # 5) Swap + intra-attribute formatting drift
+    pred_drift = json.loads(json.dumps(gt))
+    pred_drift["seller"] = {"name": "delaware", "entity_type": "Corporation", "jurisdiction": "Pfizer Inc"}
+    score, results = judge.score_spa(gt, pred_drift, judge=fail_if_called)
+    assert abs(score - (28 / 29)) < 1e-9
+    assert results["seller"] is False
+
+    # 6) All 10 generated SPA tasks (when present in workspace)
+    generated = _find_generated_spa_gts()
+    for tid, task_gt in generated:
+        # name <-> jurisdiction across all 10 SPA tasks -> 26/29 each, zero judge calls
+        swapped = json.loads(json.dumps(task_gt))
+        for pf in ("purchaser", "seller", "company"):
+            swapped[pf]["name"], swapped[pf]["jurisdiction"] = (
+                swapped[pf]["jurisdiction"],
+                swapped[pf]["name"],
+            )
+        task_score, task_results = judge.score_spa(task_gt, swapped, judge=fail_if_called)
+        assert abs(task_score - (26 / 29)) < 1e-9, tid
+        assert task_results["purchaser"] is False, tid
+        assert task_results["seller"] is False, tid
+        assert task_results["company"] is False, tid
+
+        # entity_type <-> jurisdiction on distinct attrs
+        swapped_ej = json.loads(json.dumps(task_gt))
+        expected_false = 0
+        for pf in ("purchaser", "seller", "company"):
+            swapped_ej[pf]["entity_type"], swapped_ej[pf]["jurisdiction"] = (
+                swapped_ej[pf]["jurisdiction"],
+                swapped_ej[pf]["entity_type"],
+            )
+            if judge._party_attr_norm(task_gt[pf]["entity_type"]) != judge._party_attr_norm(
+                task_gt[pf]["jurisdiction"]
+            ):
+                expected_false += 1
+        ej_score, _ = judge.score_spa(task_gt, swapped_ej, judge=fail_if_called)
+        assert abs(ej_score - ((29 - expected_false) / 29)) < 1e-9, tid
+
+
+def test_spa_party_non_swap_judge_fallback_and_prompt_guardrail():
+    # Case A: Redundant jurisdiction in entity_type routes to judge (neither det_true nor swap)
+    gt = _sample_spa_gt()
+    pred = json.loads(json.dumps(gt))
+    pred["purchaser"] = {
+        "name": "HealthEquity, Inc.",
+        "entity_type": "Delaware corporation",
+        "jurisdiction": "Delaware",
+    }
+    assert not judge._fields_match_deterministic("purchaser", gt["purchaser"], pred["purchaser"])
+    assert not judge._is_party_cross_field_swap(gt["purchaser"], pred["purchaser"])
+    calls = []
+
+    def judge_true(prompt):
+        calls.append(prompt)
+        return {"fields": {"purchaser": True}}
+
+    score, results = judge.score_spa(gt, pred, judge=judge_true)
+    assert len(calls) == 1
+    assert score == 1.0 and results["purchaser"] is True
+
+    # Case B: Company name containing jurisdiction truncated to jurisdiction while jurisdiction is intact
+    gt_del = _sample_spa_gt()
+    gt_del["company"] = {"name": "Delaware Corp.", "entity_type": "corporation", "jurisdiction": "Delaware"}
+    pred_del = json.loads(json.dumps(gt_del))
+    pred_del["company"] = {"name": "Delaware", "entity_type": "corporation", "jurisdiction": "Delaware"}
+    assert not judge._fields_match_deterministic("company", gt_del["company"], pred_del["company"])
+    assert not judge._is_party_cross_field_swap(gt_del["company"], pred_del["company"])
+    del_calls = []
+    score, results = judge.score_spa(
+        gt_del,
+        pred_del,
+        judge=lambda p: (del_calls.append(p), {"fields": {"company": False}})[1],
+    )
+    assert len(del_calls) == 1
+    assert results["company"] is False
+
+    # Case C: Flat string prediction vs dict party routes to judge (no deterministic pass)
+    pred_flat = json.loads(json.dumps(gt))
+    pred_flat["purchaser"] = "HealthEquity, Inc. Delaware corporation"
+    assert not judge._fields_match_deterministic("purchaser", gt["purchaser"], pred_flat["purchaser"])
+    assert not judge._is_party_cross_field_swap(gt["purchaser"], pred_flat["purchaser"])
+    flat_calls = []
+    score, results = judge.score_spa(
+        gt,
+        pred_flat,
+        judge=lambda p: (flat_calls.append(p), {"fields": {"purchaser": False}})[1],
+    )
+    assert len(flat_calls) == 1
+    assert results["purchaser"] is False
+
+    # Case D: Punctuation-only "???" vs "N/A" must NOT match N/A deterministically
+    gt_na = _sample_spa_gt()
+    gt_na["seller"] = {"name": "Seller Corp.", "entity_type": "N/A", "jurisdiction": "N/A"}
+    pred_q = json.loads(json.dumps(gt_na))
+    pred_q["seller"] = {"name": "Seller Corp.", "entity_type": "???", "jurisdiction": "N/A"}
+    assert not judge._fields_match_deterministic("seller", gt_na["seller"], pred_q["seller"])
+    assert not judge._is_party_cross_field_swap(gt_na["seller"], pred_q["seller"])
+    q_calls = []
+    score, results = judge.score_spa(
+        gt_na,
+        pred_q,
+        judge=lambda p: (q_calls.append(p), {"fields": {"seller": False}})[1],
+    )
+    assert len(q_calls) == 1
+    assert results["seller"] is False
+
+    # Case E: Non-string attribute value type guard (never coerced to string)
+    assert judge._party_attr_norm(["HealthEquity, Inc."]) is None
+    assert not judge._party_attrs_match(
+        {"name": "HealthEquity, Inc.", "entity_type": "corporation", "jurisdiction": "Delaware"},
+        {"name": ["HealthEquity, Inc."], "entity_type": "corporation", "jurisdiction": "Delaware"},
+    )
+
+    # Case F: Paraphrased swap routes to judge AND prompt contains explicit attribute-boundary instruction
+    pred_para = json.loads(json.dumps(gt))
+    pred_para["purchaser"] = {
+        "name": "State of Delaware",
+        "entity_type": "corporation",
+        "jurisdiction": "HealthEquity Incorporated",
+    }
+    assert not judge._fields_match_deterministic("purchaser", gt["purchaser"], pred_para["purchaser"])
+    assert not judge._is_party_cross_field_swap(gt["purchaser"], pred_para["purchaser"])
+    para_calls = []
+    score, results = judge.score_spa(
+        gt,
+        pred_para,
+        judge=lambda p: (para_calls.append(p), {"fields": {"purchaser": False}})[1],
+    )
+    assert len(para_calls) == 1
+    assert results["purchaser"] is False
+    expected_sentence = (
+        "For structured party objects (purchaser, seller, company), enforce attribute boundaries: "
+        "name, entity_type, and jurisdiction must each hold the right attribute; mark false if "
+        "values are swapped across attributes, placed in the wrong attribute, or not structured into those fields."
+    )
+    assert expected_sentence in para_calls[0]
 
 
 def test_spa_llm_fallback_and_partial_score():
