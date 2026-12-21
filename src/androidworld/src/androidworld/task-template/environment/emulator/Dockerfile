@@ -35,6 +35,18 @@ RUN git clone https://github.com/google-research/android_world.git /opt/android_
     && cd /opt/android_world && git checkout 55ddaf5edc6f6c25673aed343907d5b9dca66f84 \
     && pip install --no-cache-dir . Pillow==10.4.0 websocket-client==1.8.0
 
+# Pre-fetch benchmark APKs, OsmAnd map data, and accessibility_forwarder.apk
+# into /tmp/android_world/app_data so first boot installs locally without
+# runtime HTTPS downloads.
+RUN python3 -c '\
+import pathlib, urllib.request; \
+from android_world.env.setup_device import apps, setup; \
+[apps.download_app_data(apk) for app in setup._APPS for apk in ((app.apk_names,) if isinstance(app.apk_names, str) and app.apk_names else (app.apk_names or ()))]; \
+[apps.download_app_data(name) for name in apps.OsmAndApp.MAP_NAMES]; \
+dst = pathlib.Path("/tmp/android_world/app_data/2024.05.13-accessibility_forwarder.apk"); \
+dst.parent.mkdir(parents=True, exist_ok=True); \
+urllib.request.urlretrieve("https://storage.googleapis.com/android_env-tasks/2024.05.13-accessibility_forwarder.apk", dst)'
+
 COPY aw/ /opt/aw/
 COPY task_spec.json /opt/aw/task_spec.json
 RUN chmod +x /opt/aw/*.sh && mkdir -p /var/run/aw /logs/aw /workspace

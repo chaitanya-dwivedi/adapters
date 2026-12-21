@@ -186,10 +186,30 @@ def test_task_toml_and_docker_compose_schema_v030(tmp_path: Path) -> None:
         assert main["environment"]["AW_EMULATOR_HOST"] == "emulator"
         assert str(main["environment"]["AW_EMULATOR_ADB_PORT"]) == "5037"
         assert str(main["environment"]["AW_EMULATOR_GRPC_PORT"]) == "18554"
+        assert str(main["environment"]["AW_EMULATOR_BRIDGE_PORT"]) == "5002"
+        assert str(main["environment"]["AW_EMULATOR_CDP_PORT"]) == "19222"
     except ImportError:
         assert "context: ./emulator" in compose_text
         assert "context: ." in compose_text
         assert "condition: service_healthy" in compose_text
+
+    # 3) Double-socat CDP tunnel scripts in main & emulator
+    for sh_name in ("agent_entrypoint.sh", "wait_for_emulator.sh"):
+        sh_txt = (task_dir / "environment" / sh_name).read_text(encoding="utf-8")
+        assert "TCP-LISTEN:9222,bind=127.0.0.1,reuseaddr,fork" in sh_txt
+        assert "AW_EMULATOR_CDP_PORT:-19222" in sh_txt
+    boot_txt = (task_dir / "environment" / "emulator" / "aw" / "boot.sh").read_text(encoding="utf-8")
+    assert "TCP-LISTEN:19222,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:9222" in boot_txt
+
+    # 4) Verify emulator/Dockerfile RUN python3 -c '...' snippet parses cleanly after Dockerfile line-continuation collapse
+    import ast
+    import re
+
+    emu_df_raw = (task_dir / "environment" / "emulator" / "Dockerfile").read_text(encoding="utf-8")
+    emu_df_collapsed = re.sub(r"\\\n", "", emu_df_raw)
+    m = re.search(r"RUN python3 -c '([^']+)'", emu_df_collapsed)
+    assert m is not None, "Expected RUN python3 -c '...' prefetch command in emulator/Dockerfile"
+    ast.parse(m.group(1))
 
 
 # ---------------------------------------------------------------------------
@@ -428,8 +448,10 @@ def test_daemon_init_resets_home_and_hides_ui_and_scores_both_modes(
         events: list[tuple[str, Any]] = []
 
         class _FakeEnv:
+            controller = SimpleNamespace(name="fake_ctrl")
+
             def reset(self, go_home: bool = False) -> None:
-                events.append(("reset", go_home))
+                raise AssertionError("env.reset() must NOT be called (it triggers svc wifi enable)")
 
             def hide_automation_ui(self) -> None:
                 events.append(("hide_automation_ui", None))
@@ -447,16 +469,34 @@ def test_daemon_init_resets_home_and_hides_ui_and_scores_both_modes(
         fake_env = _FakeEnv()
         fake_task = _FakeTask()
 
-        # Stub android_world.env.env_launcher
+        # Stub android_world.env.env_launcher + adb_utils + cached a11y apk hook
         aw_pkg = types.ModuleType("android_world")
         aw_pkg.__path__ = []  # type: ignore[attr-defined]
         aw_env_pkg = types.ModuleType("android_world.env")
         aw_env_pkg.__path__ = []  # type: ignore[attr-defined]
         launcher_mod = types.ModuleType("android_world.env.env_launcher")
         launcher_mod.load_and_setup_env = lambda **kw: fake_env  # type: ignore[attr-defined]
+        adb_utils_mod = types.ModuleType("android_world.env.adb_utils")
+        adb_utils_mod.press_home_button = lambda ctrl: events.append(("press_home_button", ctrl))  # type: ignore[attr-defined]
+
+        a11y_pkg = types.ModuleType("android_env")
+        a11y_pkg.__path__ = []  # type: ignore[attr-defined]
+        a11y_wrap_pkg = types.ModuleType("android_env.wrappers")
+        a11y_wrap_pkg.__path__ = []  # type: ignore[attr-defined]
+        a11y_mod = types.ModuleType("android_env.wrappers.a11y_grpc_wrapper")
+        a11y_mod._get_accessibility_forwarder_apk = lambda: (_ for _ in ()).throw(AssertionError("should use cached APK"))  # type: ignore[attr-defined]
+
         monkeypatch.setitem(sys.modules, "android_world", aw_pkg)
         monkeypatch.setitem(sys.modules, "android_world.env", aw_env_pkg)
         monkeypatch.setitem(sys.modules, "android_world.env.env_launcher", launcher_mod)
+        monkeypatch.setitem(sys.modules, "android_world.env.adb_utils", adb_utils_mod)
+        monkeypatch.setitem(sys.modules, "android_env", a11y_pkg)
+        monkeypatch.setitem(sys.modules, "android_env.wrappers", a11y_wrap_pkg)
+        monkeypatch.setitem(sys.modules, "android_env.wrappers.a11y_grpc_wrapper", a11y_mod)
+
+        cached_apk = tmp_path / f"2024.05.13-accessibility_forwarder_{start_on_home}.apk"
+        cached_apk.write_bytes(b"PK-FAKE-A11Y-APK")
+        monkeypatch.setattr(daemon_mod, "CACHED_A11Y_APK", cached_apk)
 
         spec_path = tmp_path / f"spec_{start_on_home}.json"
         spec_path.write_text(
@@ -471,8 +511,12 @@ def test_daemon_init_resets_home_and_hides_ui_and_scores_both_modes(
         daemon_mod._init()
         assert daemon_mod.STATE["ready"] is True
         assert daemon_mod.STATE["error"] is None
-        assert [e[0] for e in events] == ["initialize_task", "reset", "hide_automation_ui"]
-        assert events[1] == ("reset", start_on_home)
+        assert a11y_mod._get_accessibility_forwarder_apk() == b"PK-FAKE-A11Y-APK"
+        if start_on_home:
+            assert [e[0] for e in events] == ["initialize_task", "press_home_button", "hide_automation_ui"]
+            assert events[1][1] is fake_env.controller
+        else:
+            assert [e[0] for e in events] == ["initialize_task", "hide_automation_ui"]
         assert daemon_mod._score() == {"mode": "state", "score": 0.5}
 
     # IR answer mode payload extraction
@@ -516,6 +560,334 @@ def test_daemon_init_resets_home_and_hides_ui_and_scores_both_modes(
         "tolerance": None,
         "expected_answers": ["October 15 2023 14:30"],
     }
+
+
+def test_daemon_port_5002_bridge_isolation_and_env_bridge_remote_proxy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify daemon BridgeHandler (port 5002) exposes ONLY non-secret observation/action RPCs,
+    rejects /score, /oracle, /task_spec with 404, never calls env.reset(), and works end-to-end
+    with agents/env_bridge.py remote proxy mode without calling env_launcher.load_and_setup_env()."""
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from PIL import Image
+
+    from androidworld.agents import env_bridge
+
+    daemon_mod = _load_module("aw_daemon_bridge_5002", AW_DIR / "daemon.py")
+    events: list[tuple[str, Any]] = []
+
+    class _FakePixels:
+        pass
+
+    class _FakeEnv:
+        controller = SimpleNamespace(tag="sidecar_ctrl")
+        logical_screen_size = (1080, 2400)
+
+        def reset(self, go_home: bool = False) -> None:
+            raise AssertionError("Bridge /reset must NOT call env.reset() (clobbers Wi-Fi)")
+
+        def hide_automation_ui(self) -> None:
+            events.append(("hide_automation_ui", None))
+
+        def get_state(self, wait_to_stabilize: bool = False):
+            events.append(("get_state", wait_to_stabilize))
+            el = SimpleNamespace(
+                text="Wi-Fi",
+                content_description="Wi-Fi switch",
+                class_name="android.widget.Switch",
+                is_visible=True,
+                is_clickable=True,
+                is_enabled=True,
+                bbox_pixels=SimpleNamespace(x_min=10, x_max=210, y_min=100, y_max=180),
+            )
+            return SimpleNamespace(ui_elements=[el], pixels=_FakePixels())
+
+        def execute_action(self, action: Any) -> None:
+            events.append(("execute_action", action))
+
+    # Stub Pillow Image.fromarray for _FakePixels and upstream android_world modules
+    orig_fromarray = Image.fromarray
+
+    def _fake_fromarray(obj, *a, **kw):
+        if isinstance(obj, _FakePixels):
+            return Image.new("RGB", (4, 4), (10, 20, 30))
+        return orig_fromarray(obj, *a, **kw)
+
+    monkeypatch.setattr(Image, "fromarray", _fake_fromarray)
+
+    aw_pkg = types.ModuleType("android_world")
+    aw_pkg.__path__ = []  # type: ignore[attr-defined]
+    aw_env_pkg = types.ModuleType("android_world.env")
+    aw_env_pkg.__path__ = []  # type: ignore[attr-defined]
+    aw_agents_pkg = types.ModuleType("android_world.agents")
+    aw_agents_pkg.__path__ = []  # type: ignore[attr-defined]
+    adb_utils_mod = types.ModuleType("android_world.env.adb_utils")
+    adb_utils_mod.press_home_button = lambda ctrl: events.append(("press_home_button", ctrl))  # type: ignore[attr-defined]
+    launcher_mod = types.ModuleType("android_world.env.env_launcher")
+    launcher_mod.load_and_setup_env = lambda **kw: (_ for _ in ()).throw(AssertionError("load_and_setup_env must NOT be called in remote mode"))  # type: ignore[attr-defined]
+
+    class _FakeJSONAction:
+        def __init__(self, **kw):
+            self.data = kw
+            self.action_type = kw.get("action_type")
+            self.text = kw.get("text")
+
+    json_action_mod = types.ModuleType("android_world.env.json_action")
+    json_action_mod.JSONAction = _FakeJSONAction  # type: ignore[attr-defined]
+    t3a_mod = types.ModuleType("android_world.agents.t3a")
+    t3a_mod._generate_ui_elements_description_list_full = (  # type: ignore[attr-defined]
+        lambda elems, sz: f"UI element 0: {elems[0].text} ({sz[0]}x{sz[1]})"
+    )
+
+    monkeypatch.setitem(sys.modules, "android_world", aw_pkg)
+    monkeypatch.setitem(sys.modules, "android_world.env", aw_env_pkg)
+    monkeypatch.setitem(sys.modules, "android_world.agents", aw_agents_pkg)
+    monkeypatch.setitem(sys.modules, "android_world.env.adb_utils", adb_utils_mod)
+    monkeypatch.setitem(sys.modules, "android_world.env.env_launcher", launcher_mod)
+    monkeypatch.setitem(sys.modules, "android_world.env.json_action", json_action_mod)
+    monkeypatch.setitem(sys.modules, "android_world.agents.t3a", t3a_mod)
+
+    daemon_mod.SPEC = {
+        "name": "SystemWifiTurnOff",
+        "goal": "Turn off Wi-Fi",
+        "params_pickle_b64": "SECRET_PICKLE_PAYLOAD",
+        "params_repr": "{'secret': 'value'}",
+        "answer_task": False,
+    }
+    daemon_mod.STATE.update(ready=True, error=None, env=_FakeEnv(), task=SimpleNamespace())
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), daemon_mod.BridgeHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        def _req(method: str, path: str, body: dict | None = None):
+            data = None if method == "GET" else json.dumps(body or {}).encode("utf-8")
+            headers = {} if method == "GET" else {"Content-Type": "application/json"}
+            req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, r.read().decode("utf-8")
+            except urllib.error.HTTPError as e:
+                return e.code, e.read().decode("utf-8")
+
+        # 1) Health & ready endpoints
+        code, raw = _req("GET", "/health")
+        assert code == 200 and json.loads(raw) == {"ok": True, "ready": True}
+        code, raw = _req("GET", "/ready")
+        assert code == 200 and json.loads(raw) == {"ok": True, "ready": True}
+
+        # 2) Forbidden / secret endpoints MUST return 404 on port 5002
+        for method, bad_path in [
+            ("POST", "/score"),
+            ("GET", "/score"),
+            ("POST", "/oracle"),
+            ("GET", "/oracle"),
+            ("GET", "/task_spec"),
+            ("POST", "/task_spec"),
+        ]:
+            code, raw = _req(method, bad_path)
+            assert code == 404, f"{method} {bad_path} should be 404 on port 5002, got {code}"
+            assert "SECRET_PICKLE_PAYLOAD" not in raw
+            assert "params_repr" not in raw
+
+        # 3) Reset with go_home=False skips press_home_button, still hides UI, never calls env.reset()
+        code, raw = _req("POST", "/reset", {"go_home": False})
+        assert code == 200 and json.loads(raw) == {"ok": True}
+        assert ("hide_automation_ui", None) in events
+        assert not any(e[0] == "press_home_button" for e in events)
+
+        # 4) End-to-end env_bridge remote proxy mode pointing at our live BridgeHandler
+        meta_file = tmp_path / "task_meta.json"
+        meta_file.write_text(json.dumps({"name": "SystemWifiTurnOff", "goal": "Turn off Wi-Fi", "complexity": 1.0}), encoding="utf-8")
+        answer_file = tmp_path / "answer.txt"
+        before_png = tmp_path / "imgs" / "before.png"
+        after_png = tmp_path / "imgs" / "after.png"
+
+        monkeypatch.setattr(env_bridge, "TASK_META_PATH", meta_file)
+        monkeypatch.setattr(env_bridge, "ANSWER_FILE", answer_file)
+        monkeypatch.setattr(env_bridge, "_ENV", None)
+        monkeypatch.setenv("AW_EMULATOR_HOST", "127.0.0.1")
+        monkeypatch.setenv("AW_EMULATOR_BRIDGE_PORT", str(port))
+
+        reset_res = env_bridge._handle_reset({"go_home": True})
+        assert reset_res["ok"] is True
+        assert reset_res["task_spec"]["goal"] == "Turn off Wi-Fi"
+        assert "params_pickle_b64" not in json.dumps(reset_res)
+        assert any(e[0] == "press_home_button" for e in events)
+
+        state_res = env_bridge._handle_state({"save_screenshot_path": str(before_png)})
+        assert state_res["num_ui_elements"] == 1
+        assert state_res["logical_screen_size"] == [1080, 2400]
+        assert "UI element 0: Wi-Fi" in state_res["ui_elements_description"]
+        assert before_png.is_file() and before_png.read_bytes().startswith(b"\x89PNG")
+
+        exec_res = env_bridge._handle_execute({
+            "action": {"action_type": "answer", "text": "Wi-Fi off"},
+            "save_screenshot_path": str(after_png),
+        })
+        assert exec_res["ok"] is True
+        assert answer_file.read_text(encoding="utf-8") == "Wi-Fi off"
+        assert after_png.is_file() and after_png.read_bytes().startswith(b"\x89PNG")
+        assert env_bridge._ENV is None  # never instantiated local env
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_run_oracle_remote_bridge_env_and_controller(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify solution/run_oracle.py RemoteBridgeEnv uses AdbController + AdbCallParser +
+    sidecar /state bridge (NEVER env_launcher.load_and_setup_env) when AW_EMULATOR_HOST=emulator."""
+    import dataclasses
+    import urllib.request
+
+    run_oracle_mod = _load_module("aw_run_oracle_mod", SOLUTION_DIR / "run_oracle.py")
+
+    # Stub android_env.components + android_world.env + android_world.utils.file_utils
+    ae_pkg = types.ModuleType("android_env")
+    ae_pkg.__path__ = []  # type: ignore[attr-defined]
+    ae_comp_pkg = types.ModuleType("android_env.components")
+    ae_comp_pkg.__path__ = []  # type: ignore[attr-defined]
+
+    created_cfgs: list[dict[str, Any]] = []
+    parsed_reqs: list[Any] = []
+
+    class _FakeCfg:
+        def __init__(self, **kw):
+            created_cfgs.append(kw)
+            self.__dict__.update(kw)
+
+    class _FakeAdbCtrl:
+        def __init__(self, cfg):
+            self.cfg = cfg
+
+    class _FakeParser:
+        def __init__(self, adb_controller):
+            self.adb_controller = adb_controller
+
+        def parse(self, req):
+            parsed_reqs.append(req)
+            return SimpleNamespace(status=0, req=req)
+
+    cfg_mod = types.ModuleType("android_env.components.config_classes")
+    cfg_mod.AdbControllerConfig = _FakeCfg  # type: ignore[attr-defined]
+    adb_ctrl_mod = types.ModuleType("android_env.components.adb_controller")
+    adb_ctrl_mod.AdbController = _FakeAdbCtrl  # type: ignore[attr-defined]
+    parser_mod = types.ModuleType("android_env.components.adb_call_parser")
+    parser_mod.AdbCallParser = _FakeParser  # type: ignore[attr-defined]
+
+    @dataclasses.dataclass
+    class _FakeBBox:
+        x_min: int
+        x_max: int
+        y_min: int
+        y_max: int
+
+    @dataclasses.dataclass
+    class _FakeUIElement:
+        text: str | None = None
+        content_description: str | None = None
+        class_name: str | None = None
+        bbox_pixels: Any = None
+        is_visible: bool = True
+        is_clickable: bool = False
+        is_enabled: bool = True
+
+    aw_pkg = types.ModuleType("android_world")
+    aw_pkg.__path__ = []  # type: ignore[attr-defined]
+    aw_env_pkg = types.ModuleType("android_world.env")
+    aw_env_pkg.__path__ = []  # type: ignore[attr-defined]
+    rep_mod = types.ModuleType("android_world.env.representation_utils")
+    rep_mod.BoundingBox = _FakeBBox  # type: ignore[attr-defined]
+    rep_mod.UIElement = _FakeUIElement  # type: ignore[attr-defined]
+    launcher_mod = types.ModuleType("android_world.env.env_launcher")
+    launcher_mod.load_and_setup_env = lambda **kw: (_ for _ in ()).throw(AssertionError("must NOT call load_and_setup_env"))  # type: ignore[attr-defined]
+    adb_utils_mod = types.ModuleType("android_world.env.adb_utils")
+    adb_utils_mod.get_logical_screen_size = lambda ctrl: (1080, 2400)  # type: ignore[attr-defined]
+    adb_utils_mod.get_physical_frame_boundary = lambda ctrl: (0, 0, 1080, 2400)  # type: ignore[attr-defined]
+
+    file_ops: list[tuple[str, Any]] = []
+    utils_pkg = types.ModuleType("android_world.utils")
+    utils_pkg.__path__ = []  # type: ignore[attr-defined]
+    fu_mod = types.ModuleType("android_world.utils.file_utils")
+    fu_mod.tmp_directory_from_device = lambda d, c, t: (file_ops.append(("pull", d)), str(tmp_path))[1]  # type: ignore[attr-defined]
+    fu_mod.clear_directory = lambda d, c: file_ops.append(("clear", d))  # type: ignore[attr-defined]
+    fu_mod.copy_data_to_device = lambda l, r, c, t: file_ops.append(("copy", (l, r)))  # type: ignore[attr-defined]
+
+    for k, v in {
+        "android_env": ae_pkg,
+        "android_env.components": ae_comp_pkg,
+        "android_env.components.config_classes": cfg_mod,
+        "android_env.components.adb_controller": adb_ctrl_mod,
+        "android_env.components.adb_call_parser": parser_mod,
+        "android_world": aw_pkg,
+        "android_world.env": aw_env_pkg,
+        "android_world.env.representation_utils": rep_mod,
+        "android_world.env.env_launcher": launcher_mod,
+        "android_world.env.adb_utils": adb_utils_mod,
+        "android_world.utils": utils_pkg,
+        "android_world.utils.file_utils": fu_mod,
+    }.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
+    monkeypatch.setenv("AW_EMULATOR_HOST", "emulator")
+    monkeypatch.setenv("AW_EMULATOR_BRIDGE_PORT", "5002")
+
+    env = run_oracle_mod._build_env()
+    assert isinstance(env, run_oracle_mod.RemoteBridgeEnv)
+    assert created_cfgs == [{"adb_path": run_oracle_mod._resolve_adb_path(), "adb_server_port": 5037, "device_name": "emulator-5554"}]
+    assert env.controller.env is env.controller
+
+    # execute_adb_call delegates to parser.parse
+    resp = env.controller.execute_adb_call("FAKE_REQ")
+    assert resp.req == "FAKE_REQ"
+    assert parsed_reqs == ["FAKE_REQ"]
+
+    # pull_file / push_file delegate to file_utils
+    assert env.controller.pull_file("/data/data/app/databases/app.db", 10) == str(tmp_path)
+    env.controller.push_file("/tmp/local.db", "/data/data/app/databases/app.db", 10)
+    assert file_ops == [
+        ("pull", "/data/data/app/databases"),
+        ("clear", "/data/data/app/databases"),
+        ("copy", ("/tmp/local.db", "/data/data/app/databases/app.db")),
+    ]
+    assert env.logical_screen_size == (1080, 2400)
+    assert env.device_screen_size == (1080, 2400)
+
+    # get_ui_elements POSTs http://emulator:5002/state and reconstructs UIElement + BoundingBox
+    seen_req: list[tuple[str, dict]] = []
+
+    def _fake_urlopen(req, timeout=120):
+        seen_req.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+        body = {
+            "ok": True,
+            "ui_elements": [
+                {
+                    "text": "Send",
+                    "content_description": "Send SMS",
+                    "class_name": "android.widget.Button",
+                    "is_visible": True,
+                    "is_clickable": True,
+                    "is_enabled": True,
+                    "bbox_pixels": {"x_min": 10, "x_max": 90, "y_min": 20, "y_max": 60},
+                }
+            ],
+        }
+        return io.BytesIO(json.dumps(body).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    elems = env.controller.get_ui_elements()
+    assert seen_req == [("http://emulator:5002/state", {"wait_to_stabilize": False, "include_screenshot": False})]
+    assert len(elems) == 1
+    assert elems[0].text == "Send"
+    assert elems[0].bbox_pixels == _FakeBBox(10, 90, 20, 60)
 
 
 # ---------------------------------------------------------------------------
@@ -622,18 +994,20 @@ def test_standalone_oracles_markor_sql_ir_and_browser_sidecar(
         srv.shutdown()
         srv.server_close()
 
-    # _cdp_session queries http://emulator:<port>/json, matches task.html, and rewrites ws://127.0.0.1: -> ws://emulator:
+    # _cdp_session ALWAYS queries http://127.0.0.1:<port>/json (Host check), matches task.html,
+    # and keeps ws://127.0.0.1:<port>/... (rewriting ws://localhost: -> ws://127.0.0.1:, NEVER ws://emulator:)
     ws_connected: list[str] = []
     json_urls: list[str] = []
-    monkeypatch.setattr(oracles.subprocess, "run", lambda cmd, **kw: SimpleNamespace(returncode=0))
+    adb_cmds: list[list[str]] = []
+    monkeypatch.setattr(oracles.subprocess, "run", lambda cmd, **kw: (adb_cmds.append(list(cmd)), SimpleNamespace(returncode=0))[1])
 
     import urllib.request
 
     def _fake_urlopen(url, timeout=5):
         json_urls.append(url)
         tabs = [
-            {"type": "page", "url": "chrome://newtab/", "webSocketDebuggerUrl": "ws://127.0.0.1:9999/devtools/page/0"},
-            {"type": "page", "url": "http://172.20.0.5:43210/task.html", "webSocketDebuggerUrl": "ws://127.0.0.1:9999/devtools/page/1"},
+            {"type": "page", "url": "chrome://newtab/", "webSocketDebuggerUrl": "ws://localhost:9222/devtools/page/0"},
+            {"type": "page", "url": "http://172.20.0.5:43210/task.html", "webSocketDebuggerUrl": "ws://localhost:9222/devtools/page/1"},
         ]
         return io.BytesIO(json.dumps(tabs).encode("utf-8"))
 
@@ -642,9 +1016,34 @@ def test_standalone_oracles_markor_sql_ir_and_browser_sidecar(
     ws_mod.create_connection = lambda url, timeout=30: (ws_connected.append(url), SimpleNamespace(close=lambda: None))[1]  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "websocket", ws_mod)
 
-    oracles._cdp_session(port=9999, timeout=4)
-    assert json_urls == ["http://emulator:9999/json"]
-    assert ws_connected == ["ws://emulator:9999/devtools/page/1"]
+    oracles._cdp_session(port=9222, timeout=4)
+    assert json_urls == ["http://127.0.0.1:9222/json"]
+    assert ws_connected == ["ws://127.0.0.1:9222/devtools/page/1"]
+
+    # All 3 browser oracles under AW_EMULATOR_HOST=emulator use fixed port=9222 (never _free_port())
+    monkeypatch.setattr(oracles, "_free_port", lambda: (_ for _ in ()).throw(AssertionError("_free_port must not be called for remote emulator")))
+    cdp_ports: list[int] = []
+
+    class _FakeWS:
+        def __init__(self):
+            self.last_expr = ""
+
+        def send(self, payload: str) -> None:
+            self.last_expr = json.loads(payload)["params"]["expression"]
+
+        def recv(self) -> str:
+            val = json.dumps([[" ", "#"], [" ", "$"]]) if "mazeLayout" in self.last_expr else 1
+            return json.dumps({"id": 1, "result": {"result": {"value": val}}})
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(oracles, "_cdp_session", lambda port=9222, timeout=60: (cdp_ports.append(port), _FakeWS())[1])
+    fake_env = SimpleNamespace(controller=SimpleNamespace())
+    oracles.browser_maze(fake_env, SimpleNamespace(params={}), {"name": "BrowserMaze"})
+    oracles.browser_multiply(fake_env, SimpleNamespace(params={}), {"name": "BrowserMultiply"})
+    oracles.browser_draw(fake_env, SimpleNamespace(params={}), {"name": "BrowserDraw"})
+    assert cdp_ports == [9222, 9222, 9222]
 
 
 # ---------------------------------------------------------------------------

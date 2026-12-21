@@ -75,6 +75,10 @@ exec 9>/tmp/aw_boot.lock; flock -n 9 || exit 0
     nohup socat TCP-LISTEN:18554,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:8554 </dev/null >> /logs/aw/grpc_proxy.log 2>&1 &
   fi
 
+  if ! pgrep -f "[s]ocat TCP-LISTEN:19222" >/dev/null 2>&1; then
+    nohup socat TCP-LISTEN:19222,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:9222 </dev/null >> /logs/aw/cdp_proxy.log 2>&1 &
+  fi
+
   export GRPC_VERBOSITY=ERROR GRPC_ENABLE_FORK_SUPPORT=0 GLOG_minloglevel=2
   nohup python3 /opt/aw/daemon.py </dev/null > /logs/aw/daemon.log 2>&1 &
   log "launched /opt/aw/daemon.py"

@@ -1,27 +1,40 @@
-"""Isolated sidecar AndroidWorld daemon (bound strictly to 127.0.0.1:5000).
+"""Isolated sidecar AndroidWorld daemon.
 
-Holds the AndroidWorld `env` and the instantiated task object (many `is_successful`
-implementations depend on state captured during `initialize_task`, so init and scoring
-must happen in the same process). Endpoints (127.0.0.1:5000 only):
-  GET  /ready   -> 200 once the emulator is up and task.initialize_task() has finished
-  POST /score   -> for state tasks:  {"mode": "state", "score": float}
-                   for answer tasks: {"mode": "answer", "match_types": [...],
-                                      "tolerance": float|None, "expected_answers": [...]}
+Holds the single AndroidWorld `AsyncEnv` (single `A11yGrpcWrapper` owner) and the
+instantiated task object (many `is_successful` implementations depend on state
+captured during `initialize_task`, so init and scoring must happen in the same
+process).
+
+Runs two HTTP servers sharing `STATE["env"]` under `LOCK`:
+1. Private scoring server on 127.0.0.1:5000 (unreachable from `main`):
+     GET  /ready  -> 200 once the emulator is up and task.initialize_task() has finished
+     POST /score  -> for state tasks:  {"mode": "state", "score": float}
+                     for answer tasks: {"mode": "answer", "match_types": [...],
+                                        "tolerance": float|None, "expected_answers": [...]}
+2. Non-secret observation/action RPC bridge on 0.0.0.0:5002 (for `main` T3AAgent/oracle):
+     GET  /health, /ready -> readiness status only (no secrets)
+     POST /reset          -> Wi-Fi-safe Home reset + hide_automation_ui (no env.reset())
+     POST /state          -> UI elements, description, logical_screen_size, optional PNG b64
+     POST /step           -> executes JSONAction and returns post-action state
+   NEVER exposes /score, /oracle, task_spec.json, or ground-truth parameters.
 """
 import base64
 import datetime
+import io
 import json
 import os
 import pickle
 import shutil
 import sys
 import threading
+import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 TASK_SPEC_PATH = Path("/opt/aw/task_spec.json")
 APPS_MARKER = Path("/opt/aw/.apps_ready")
+CACHED_A11Y_APK = Path("/tmp/android_world/app_data/2024.05.13-accessibility_forwarder.apk")
 SPEC = None
 STATE = {"ready": False, "error": None, "env": None, "task": None}
 LOCK = threading.Lock()
@@ -33,6 +46,35 @@ def _get_spec() -> dict:
     if SPEC is None:
         SPEC = json.loads(TASK_SPEC_PATH.read_text(encoding="utf-8"))
     return SPEC
+
+
+def _install_cached_a11y_apk_hook() -> bool:
+    """Use pre-fetched accessibility_forwarder.apk from build-time cache when present."""
+    if not CACHED_A11Y_APK.is_file():
+        return False
+    try:
+        from android_env.wrappers import a11y_grpc_wrapper
+    except ImportError:
+        return False
+    if not hasattr(a11y_grpc_wrapper, "_get_accessibility_forwarder_apk"):
+        return False
+    apk_bytes = CACHED_A11Y_APK.read_bytes()
+    a11y_grpc_wrapper._get_accessibility_forwarder_apk = lambda _b=apk_bytes: _b  # noqa: SLF001
+    return True
+
+
+def _reset_home_and_ui(env, go_home: bool = True) -> None:
+    """Reset to Home screen and hide automation overlay WITHOUT calling env.reset().
+
+    Calling `env.reset()` invokes `A11yGrpcWrapper.reset()` ->
+    `attempt_enable_networking()` -> `adb shell svc wifi enable`, which clobbers
+    Wi-Fi-off tasks initialized by `task.initialize_task(env)`.
+    """
+    if go_home:
+        from android_world.env import adb_utils
+
+        adb_utils.press_home_button(env.controller)
+    env.hide_automation_ui()
 
 
 def _build_task(spec: dict | None = None):
@@ -48,6 +90,7 @@ def _build_task(spec: dict | None = None):
 
 def _init():
     try:
+        _install_cached_a11y_apk_hook()
         from android_world.env import env_launcher
 
         spec = _get_spec()
@@ -65,8 +108,7 @@ def _init():
         task = _build_task(spec)
         assert task.goal == spec["goal"], "goal mismatch vs. exported spec"
         task.initialize_task(env)
-        env.reset(go_home=bool(getattr(task, "start_on_home_screen", True)))
-        env.hide_automation_ui()
+        _reset_home_and_ui(env, go_home=bool(getattr(task, "start_on_home_screen", True)))
         STATE.update(env=env, task=task, ready=True)
         print("[aw-daemon] ready", flush=True)
     except Exception:  # noqa: BLE001
@@ -116,7 +158,117 @@ def _score() -> dict:
     return {"mode": "state", "score": float(task.is_successful(env))}
 
 
+def _fetch_state(env, transition_pause=None, wait_to_stabilize=None):
+    if transition_pause is not None:
+        pause = float(transition_pause)
+        if pause > 0:
+            time.sleep(pause)
+        return env.get_state(wait_to_stabilize=False)
+    stabilize = True if wait_to_stabilize is None else bool(wait_to_stabilize)
+    return env.get_state(wait_to_stabilize=stabilize)
+
+
+def _serialize_ui_element(el) -> dict:
+    b = getattr(el, "bbox_pixels", None)
+    bbox = (
+        {
+            "x_min": b.x_min,
+            "x_max": b.x_max,
+            "y_min": b.y_min,
+            "y_max": b.y_max,
+        }
+        if b is not None
+        else None
+    )
+    return {
+        "text": getattr(el, "text", None),
+        "content_description": getattr(el, "content_description", None),
+        "class_name": getattr(el, "class_name", None),
+        "is_visible": getattr(el, "is_visible", True),
+        "is_clickable": getattr(el, "is_clickable", False),
+        "is_enabled": getattr(el, "is_enabled", True),
+        "bbox_pixels": bbox,
+    }
+
+
+def _encode_screenshot_b64(pixels) -> str | None:
+    if pixels is None:
+        return None
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.fromarray(pixels).save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _state_response(
+    env,
+    *,
+    transition_pause=None,
+    wait_to_stabilize=None,
+    include_screenshot: bool = False,
+) -> dict:
+    from android_world.agents import t3a
+
+    state = _fetch_state(env, transition_pause, wait_to_stabilize)
+    logical_screen_size = env.logical_screen_size
+    ui_elements = state.ui_elements
+    description = t3a._generate_ui_elements_description_list_full(  # noqa: SLF001
+        ui_elements,
+        logical_screen_size,
+    )
+    serialized_elements = [_serialize_ui_element(el) for el in ui_elements]
+    screenshot_b64 = _encode_screenshot_b64(state.pixels) if include_screenshot else None
+    return {
+        "ok": True,
+        "ui_elements_description": description,
+        "num_ui_elements": len(ui_elements),
+        "logical_screen_size": list(logical_screen_size),
+        "ui_elements": serialized_elements,
+        "screenshot_png_b64": screenshot_b64,
+    }
+
+
+def _bridge_reset(body: dict) -> dict:
+    _reset_home_and_ui(STATE["env"], go_home=bool(body.get("go_home", True)))
+    return {"ok": True}
+
+
+def _bridge_state(body: dict) -> dict:
+    return _state_response(
+        STATE["env"],
+        transition_pause=body.get("transition_pause"),
+        wait_to_stabilize=body.get("wait_to_stabilize"),
+        include_screenshot=bool(body.get("include_screenshot", False)),
+    )
+
+
+def _bridge_step(body: dict) -> dict:
+    from android_world.env import json_action
+
+    env = STATE["env"]
+    action_dict = body.get("action") or {}
+    converted = json_action.JSONAction(**action_dict)
+    env.execute_action(converted)
+    payload = _state_response(
+        env,
+        transition_pause=body.get("transition_pause"),
+        wait_to_stabilize=body.get("wait_to_stabilize"),
+        include_screenshot=bool(body.get("include_screenshot", False)),
+    )
+    return {
+        "ok": True,
+        "after_element_list": payload["ui_elements_description"],
+        "num_ui_elements": payload["num_ui_elements"],
+        "logical_screen_size": payload["logical_screen_size"],
+        "ui_elements": payload["ui_elements"],
+        "screenshot_png_b64": payload["screenshot_png_b64"],
+    }
+
+
 class H(BaseHTTPRequestHandler):
+    """Private localhost-only scoring handler (127.0.0.1:5000)."""
+
     def _send(self, code, obj):
         body = json.dumps(obj).encode()
         self.send_response(code)
@@ -147,7 +299,59 @@ class H(BaseHTTPRequestHandler):
         pass
 
 
+class BridgeHandler(BaseHTTPRequestHandler):
+    """Non-secret observation/action RPC bridge handler (0.0.0.0:5002)."""
+
+    def _send(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):  # noqa: N802
+        if self.path in ("/health", "/ready"):
+            if STATE["error"]:
+                return self._send(500, {"ok": False, "error": STATE["error"]})
+            if STATE["ready"]:
+                return self._send(200, {"ok": True, "ready": True})
+            return self._send(503, {"ok": False, "ready": False})
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):  # noqa: N802
+        if self.path not in ("/reset", "/state", "/step"):
+            return self._send(404, {"error": "not found"})
+        if not STATE["ready"]:
+            return self._send(503, {"error": STATE["error"] or "not ready"})
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            return self._send(400, {"error": f"invalid json: {exc}"})
+        if not isinstance(body, dict):
+            return self._send(400, {"error": "JSON body must be an object"})
+        try:
+            with LOCK:
+                if self.path == "/reset":
+                    return self._send(200, _bridge_reset(body))
+                if self.path == "/state":
+                    return self._send(200, _bridge_state(body))
+                if self.path == "/step":
+                    return self._send(200, _bridge_step(body))
+        except Exception:  # noqa: BLE001
+            return self._send(500, {"error": traceback.format_exc()})
+        self._send(404, {"error": "not found"})
+
+    def log_message(self, *a):  # quiet
+        pass
+
+
 if __name__ == "__main__":
     _get_spec()
     threading.Thread(target=_init, daemon=True).start()
+    bridge_port = int(os.environ.get("AW_BRIDGE_PORT", "5002"))
+    bridge_srv = ThreadingHTTPServer(("0.0.0.0", bridge_port), BridgeHandler)
+    threading.Thread(target=bridge_srv.serve_forever, daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", 5000), H).serve_forever()

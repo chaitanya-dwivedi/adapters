@@ -1,6 +1,6 @@
 ## AndroidWorld → Harbor Adapter
 
-> **Status: Oracle-verified (`116/116`), Parity Pending.** All **116/116** deterministic oracles are verified live on a Pixel 6 / Android 13 (API 33) emulator (`arm64-v8a` native HVF), and **42/42** offline unit/isolation/parity tests pass. Harbor `linux/amd64` container parity experiments are pending Harbor team sign-off and a KVM-enabled `x86_64` Linux host.
+> **Status: Oracle-verified (`116/116`), Parity Pending.** All **116/116** deterministic oracles are verified live on a Pixel 6 / Android 13 (API 33) emulator (`arm64-v8a` native HVF), and **44/44** offline unit/isolation/parity tests pass. Harbor `linux/amd64` container parity experiments are pending Harbor team sign-off and a KVM-enabled `x86_64` Linux host.
 
 ## Overview
 
@@ -18,8 +18,8 @@ A functional Android environment + benchmark for autonomous agents from Google R
 
 - Task list/params exported once from upstream (pinned commit `55ddaf5e`) into `tasks.json` by `scripts/export_tasks.py`; generation itself needs no emulator.
 - Isolated multi-container evaluation (Harbor `>= 0.30.0` `environment_mode = "separate"` + `[[verifier.collect]]`):
-  - `emulator` sidecar (`environment/emulator/`): Android SDK + API-33 `google_apis` x86_64 AVD + upstream `android_world` (pinned) + in-sidecar scoring daemon (`aw/daemon.py` bound strictly to `127.0.0.1:5000`, unreachable from `main`). Exposes only ADB (`5037`) and emulator gRPC (`18554`) to the Compose network.
-  - `main` agent container (`environment/Dockerfile`): lightweight image with `adb` (`platform-tools`), `android_world`, loopback tunnels to the `emulator` sidecar, and sanitized `task_meta.json` only (no `task_spec.json`, no `oracles.py`, no `daemon.py`).
+  - `emulator` sidecar (`environment/emulator/`): Android SDK + API-33 `google_apis` x86_64 AVD + upstream `android_world` (pinned) + pre-fetched benchmark APKs, OsmAnd map data, and `accessibility_forwarder.apk` + in-sidecar `aw/daemon.py` holding the single `A11yGrpcWrapper` / `AsyncEnv` instance. Scoring runs strictly on `127.0.0.1:5000` (unreachable from `main`); a non-secret observation/action RPC bridge on `0.0.0.0:5002` (plus ADB `5037`, emulator gRPC `18554`, and CDP `19222`) serves `main`.
+  - `main` agent container (`environment/Dockerfile`): lightweight image with `adb` (`platform-tools`), `android_world`, loopback tunnels to `emulator` (ADB `5037`, gRPC `8554`, CDP `9222`), and sanitized `task_meta.json` only (no `task_spec.json`, no `oracles.py`, no `daemon.py`). `T3AAgent` (`env_bridge.py`) and `-a oracle` (`solution/run_oracle.py`) proxy UI observations/actions to the sidecar's `5002` bridge without spawning a second `A11yGrpcWrapper`.
   - `solution/` (`oracles.py`, `run_oracle.py`, `oracle_spec.json`, `solve.sh`): uploaded ONLY when running `-a oracle`.
   - Separate verifier (`tests/Dockerfile`, `tests/test.sh`, `tests/grade.py`): lightweight container that grades the sidecar-collected `/var/run/aw/score.json` (and `/workspace/answer.txt` for IR tasks) without booting a second emulator.
 - Verifier = original checker (unchanged) via `[[verifier.collect]]` sidecar scoring + strict separate verifier validation.
@@ -37,7 +37,7 @@ Upstream ships **no oracle/reference solutions**. This adapter provides a determ
 | `injection` | 76 | end state written directly (adb settings/files, app SQLite DBs, GPX files, generated media files), i.e. the result of the UI work with the UI bypassed, using the same seed-fixed params |
 | `ui-script` | 15 | deterministic scripted UI/automation: clock, contacts, SMS (upstream helpers), browser games (Chrome DevTools), Markor+SMS |
 
-Live emulator verification on Pixel 6 / API 33 (`arm64-v8a` HVF): **116/116** tasks pass the real upstream `initialize_task -> oracle -> is_successful == 1.0` loop (`114/116` in the full sequential sweep + `2/2` VLC tasks under both `--setup` and `--no-setup`). Offline verification (`tests/offline_harness.py` + `tests/test_oracle_static.py` + `tests/test_isolation_and_verifier.py`): `68` state tasks pass on a fake device, `25/25` IR answers are accepted, and all `116/116` oracle handlers, isolation/verifier checks, and `T3AAgent` prompts/actions are unit-tested (**42/42** pytest).
+Live emulator verification on Pixel 6 / API 33 (`arm64-v8a` HVF): **116/116** tasks pass the real upstream `initialize_task -> oracle -> is_successful == 1.0` loop (`114/116` in the full sequential sweep + `2/2` VLC tasks under both `--setup` and `--no-setup`). Offline verification (`tests/offline_harness.py` + `tests/test_oracle_static.py` + `tests/test_isolation_and_verifier.py`): `68` state tasks pass on a fake device, `25/25` IR answers are accepted, and all `116/116` oracle handlers, isolation/verifier checks, and `T3AAgent` prompts/actions are unit-tested (**44/44** pytest).
 
 ## Generated Task Structure
 
@@ -128,13 +128,13 @@ harbor run -p datasets/androidworld-parity --agent-import-path androidworld.agen
 - `RecipeDeleteMultipleRecipesWithConstraint`: upstream's seed-index-0 instance is degenerate (nothing to delete), so the exporter uses seed index 1.
 - Information-retrieval answers are comma-split by upstream's checker, so ground-truth strings that contain commas may not be satisfiable by anyone (including this oracle).
 - Date/time is frozen to Oct 2023 by upstream setup; tasks derived from "now" at export time (e.g. `MarkorCreateFolder` folder name) are frozen in `tasks.json`.
-- App APK installation happens on first boot via upstream `setup_apps` (network required); baking a snapshot into the image would speed this up.
-- Each generated task includes `environment/docker-compose.yaml` (running an isolated `emulator` sidecar with `/dev/kvm` and a `/ready` `healthcheck`, plus a lightweight `main` agent container). If `/dev/kvm` is absent, `boot.sh` fails fast unless `ANDROIDWORLD_ALLOW_TCG=1` is set explicitly for slow multi-threaded software emulation debugging.
+- App APKs, OsmAnd map data (`Liechtenstein_europe.obf`), and `accessibility_forwarder.apk` are pre-fetched into `/tmp/android_world/app_data/` at Docker build time (`environment/emulator/Dockerfile`), so first-boot `setup_apps` installs locally without runtime HTTPS downloads.
+- Each generated task includes `environment/docker-compose.yaml` (running an isolated `emulator` sidecar with `/dev/kvm` and a `/ready` `healthcheck`, plus a lightweight `main` agent container talking to the sidecar via the non-secret `5002` RPC bridge, `5037` ADB, and `9222` CDP tunnels). If `/dev/kvm` is absent, `boot.sh` fails fast unless `ANDROIDWORLD_ALLOW_TCG=1` is set explicitly for slow multi-threaded software emulation debugging.
 
 ## Troubleshooting
 
 - **Missing `/dev/kvm` or emulator boot timeout (`-accel off`)**: Running the x86_64 API-33 emulator without KVM hardware acceleration is too slow and typically hits boot timeouts (`boot.sh` fails fast when `/dev/kvm` is absent unless `ANDROIDWORLD_ALLOW_TCG=1` is set). Verify host capability with `scripts/check_emulator_host.sh` before running trials; use a Linux `x86_64` host with `/dev/kvm` (Docker via `environment/docker-compose.yaml` or bare-metal/VM KVM) rather than Apple Silicon or Daytona sandboxes without `/dev/kvm`.
-- **First-boot APK installation failures**: `setup_apps` downloads benchmark APKs on first emulator boot, so outbound network access is required unless APKs/snapshots are pre-baked into the image. Inspect `/logs/aw/emulator.log` and `/logs/aw/daemon.log` inside the `emulator` sidecar container if initialization fails.
+- **First-boot app setup failures**: Benchmark APKs, OsmAnd maps, and `accessibility_forwarder.apk` are pre-cached in the `emulator` image during `docker build`, so `setup_apps` installs from `/tmp/android_world/app_data/` without runtime network access. Inspect `/logs/aw/emulator.log` and `/logs/aw/daemon.log` inside the `emulator` sidecar container if initialization fails.
 - **Harbor version compatibility**: Generated tasks use Harbor `>= 0.30.0` `environment_mode = "separate"` with `[[verifier.collect]]` sidecar scoring and sidecar artifact collection. Ensure `harbor>=0.30.0` is installed when running `harbor lint` or `harbor run`.
 
 ## Citation

@@ -538,27 +538,24 @@ def _emulator_host() -> str:
     return os.environ.get("AW_EMULATOR_HOST", "").strip()
 
 
+def _is_remote_emulator() -> bool:
+    emu_host = _emulator_host()
+    return bool(emu_host) and emu_host not in ("127.0.0.1", "localhost")
+
+
 def _cdp_session(port=9222, timeout=60):
     import urllib.request
 
     import websocket  # websocket-client
 
     subprocess.run(["adb", "forward", f"tcp:{port}", "localabstract:chrome_devtools_remote"], check=True)
-    emu_host = _emulator_host()
-    cdp_host = emu_host if emu_host and emu_host not in ("127.0.0.1", "localhost") else "127.0.0.1"
     attempts = max(1, int(timeout // 2))
     for _ in range(attempts):
         try:
-            tabs = json.load(urllib.request.urlopen(f"http://{cdp_host}:{port}/json", timeout=5))
+            tabs = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=5))
             pages = [t for t in tabs if t.get("type") == "page" and "task.html" in t.get("url", "")]
             if pages:
-                ws_url = pages[0]["webSocketDebuggerUrl"]
-                if cdp_host != "127.0.0.1":
-                    ws_url = re.sub(
-                        r"^ws://(?:127\.0\.0\.1|localhost):",
-                        f"ws://{cdp_host}:",
-                        ws_url,
-                    )
+                ws_url = re.sub(r"^ws://localhost:", "ws://127.0.0.1:", pages[0]["webSocketDebuggerUrl"])
                 return websocket.create_connection(ws_url, timeout=30)
         except Exception:  # noqa: BLE001
             pass
@@ -593,8 +590,7 @@ def _open_task_html_in_chrome(d: Dev):
     srv = http.server.ThreadingHTTPServer(("0.0.0.0", 0), handler)
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    emu_host = _emulator_host()
-    if emu_host and emu_host not in ("127.0.0.1", "localhost"):
+    if _is_remote_emulator():
         serve_host = socket.gethostbyname(socket.gethostname())
     else:
         serve_host = "10.0.2.2"
@@ -611,7 +607,7 @@ def _open_task_html_in_chrome(d: Dev):
 def _browser(env, body):
     d = _dev(env)
     srv, web = _open_task_html_in_chrome(d)
-    cdp_port = _free_port()
+    cdp_port = 9222 if _is_remote_emulator() else _free_port()
     ws = None
     try:
         ws = _cdp_session(port=cdp_port)

@@ -3,11 +3,18 @@
 Uploaded into the task container by ``T3AAgent.setup`` and run using the
 container's system Python where ``android_world`` is installed.
 Must NOT import ``harbor`` or third-party host packages.
+
+When ``AW_EMULATOR_HOST`` is set (the isolated sidecar Compose layout), this
+bridge proxies ``/reset``, ``/state``, and ``/execute`` -> ``/step`` to the
+sidecar's non-secret observation/action RPC bridge (default port 5002) and
+NEVER calls ``env_launcher.load_and_setup_env()`` inside ``main``. Answer text
+and PNG screenshots are still written locally inside ``main``.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import shutil
@@ -34,6 +41,35 @@ _SPEC: dict[str, Any] = {}
 def _resolve_adb_path() -> str:
     sdk_root = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "/opt/android"
     return shutil.which("adb") or os.path.join(sdk_root, "platform-tools", "adb")
+
+
+def _remote_bridge_base() -> str | None:
+    emu_host = os.environ.get("AW_EMULATOR_HOST", "").strip()
+    if not emu_host:
+        return None
+    port = os.environ.get("AW_EMULATOR_BRIDGE_PORT", "5002").strip() or "5002"
+    return f"http://{emu_host}:{port}"
+
+
+def _remote_request(
+    base: str,
+    endpoint: str,
+    *,
+    method: str = "POST",
+    payload: dict[str, Any] | None = None,
+    timeout: int = 120,
+) -> dict[str, Any]:
+    url = f"{base.rstrip('/')}{endpoint}"
+    data = None if method == "GET" else json.dumps(payload or {}).encode("utf-8")
+    headers = {} if method == "GET" else {"Content-Type": "application/json"}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Remote bridge {method} {url} failed ({exc.code}): {detail}") from exc
 
 
 def _load_task_spec() -> dict[str, Any]:
@@ -74,6 +110,15 @@ def _save_pixels(pixels: Any, save_path: str | None) -> str | None:
     return str(out)
 
 
+def _save_png_b64(png_b64: str | None, save_path: str | None) -> str | None:
+    if not save_path or not png_b64:
+        return None
+    out = Path(save_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(base64.b64decode(png_b64))
+    return str(out)
+
+
 def _state_payload(
     env: Any,
     *,
@@ -101,14 +146,39 @@ def _state_payload(
 def _handle_reset(body: dict[str, Any]) -> dict[str, Any]:
     global _SPEC
     _SPEC = _load_task_spec()
-    env = _get_env()
     go_home = bool(body.get("go_home", True))
+    remote = _remote_bridge_base()
+    if remote:
+        _remote_request(remote, "/reset", method="POST", payload={"go_home": go_home})
+        return {"ok": True, "task_spec": _SPEC}
+
+    env = _get_env()
     env.reset(go_home=go_home)
     env.hide_automation_ui()
     return {"ok": True, "task_spec": _SPEC}
 
 
 def _handle_state(body: dict[str, Any]) -> dict[str, Any]:
+    remote = _remote_bridge_base()
+    if remote:
+        save_path = body.get("save_screenshot_path")
+        resp = _remote_request(
+            remote,
+            "/state",
+            method="POST",
+            payload={
+                "transition_pause": body.get("transition_pause"),
+                "include_screenshot": bool(save_path),
+            },
+        )
+        saved_path = _save_png_b64(resp.get("screenshot_png_b64"), save_path)
+        return {
+            "ui_elements_description": str(resp.get("ui_elements_description") or ""),
+            "num_ui_elements": int(resp.get("num_ui_elements") or 0),
+            "logical_screen_size": list(resp.get("logical_screen_size") or []),
+            "screenshot_path": saved_path,
+        }
+
     env = _get_env()
     return _state_payload(
         env,
@@ -118,10 +188,35 @@ def _handle_state(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_execute(body: dict[str, Any]) -> dict[str, Any]:
+    action_dict = body.get("action") or {}
+    remote = _remote_bridge_base()
+    if remote:
+        if action_dict.get("action_type") == "answer":
+            ANSWER_FILE.parent.mkdir(parents=True, exist_ok=True)
+            ANSWER_FILE.write_text(str(action_dict.get("text") or ""), encoding="utf-8")
+        save_path = body.get("save_screenshot_path")
+        resp = _remote_request(
+            remote,
+            "/step",
+            method="POST",
+            payload={
+                "action": action_dict,
+                "transition_pause": body.get("transition_pause"),
+                "include_screenshot": bool(save_path),
+            },
+        )
+        saved_path = _save_png_b64(resp.get("screenshot_png_b64"), save_path)
+        return {
+            "ok": True,
+            "after_element_list": str(resp.get("after_element_list") or ""),
+            "num_ui_elements": int(resp.get("num_ui_elements") or 0),
+            "logical_screen_size": list(resp.get("logical_screen_size") or []),
+            "screenshot_path": saved_path,
+        }
+
     from android_world.env import json_action
 
     env = _get_env()
-    action_dict = body.get("action") or {}
     converted = json_action.JSONAction(**action_dict)
 
     if converted.action_type == "answer":
@@ -187,7 +282,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
 def _serve(host: str, port: int) -> int:
     with _LOCK:
         _load_task_spec()
-        _get_env()
+        if _remote_bridge_base() is None:
+            _get_env()
     server = ThreadingHTTPServer((host, port), _BridgeHandler)
     print(f"[t3a-env-bridge] listening on {host}:{port}", flush=True)
     server.serve_forever()

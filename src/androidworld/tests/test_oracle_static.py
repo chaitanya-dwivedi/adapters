@@ -226,11 +226,12 @@ def test_boot_sh_syntax_and_hardening_guards() -> None:
     res = subprocess.run(["bash", "-n", str(BOOT_SH)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
 
-    # Must use bracket trick in pgrep, auto-restarting adb -a server, gRPC socat proxy (never 5000),
+    # Must use bracket trick in pgrep, auto-restarting adb -a server, gRPC + CDP socat proxies (never 5000),
     # wait-for-device after adb root, and check boot_completed
     assert 'pgrep -f "[a]w/daemon.py"' in text
     assert "adb -a -P 5037 nodaemon server" in text
     assert "TCP-LISTEN:18554,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:8554" in text
+    assert "TCP-LISTEN:19222,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:9222" in text
     assert "5000" not in text.split("\n", 5)[-1] or "127.0.0.1:5000" not in text
     assert "adb root" in text
     assert "adb wait-for-device" in text
@@ -322,10 +323,14 @@ esac
         import time
 
         for _ in range(40):
-            if socat_log.is_file() and socat_log.read_text(encoding="utf-8").strip():
-                break
+            if socat_log.is_file():
+                s_txt = socat_log.read_text(encoding="utf-8")
+                if "18554" in s_txt and "19222" in s_txt:
+                    break
             time.sleep(0.05)
-        assert "TCP-LISTEN:18554,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:8554" in socat_log.read_text(encoding="utf-8")
+        socat_text = socat_log.read_text(encoding="utf-8")
+        assert "TCP-LISTEN:18554,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:8554" in socat_text
+        assert "TCP-LISTEN:19222,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:9222" in socat_text
     finally:
         if adb_pid_file.is_file():
             try:
@@ -344,6 +349,8 @@ def test_docker_compose_yaml_passes_kvm_and_healthcheck() -> None:
     assert "ANDROIDWORLD_ALLOW_TCG" in text
     assert "http://127.0.0.1:5000/ready" in text
     assert "AW_EMULATOR_HOST: emulator" in text
+    assert "AW_EMULATOR_BRIDGE_PORT" in text
+    assert "AW_EMULATOR_CDP_PORT" in text
     assert "service_healthy" in text
 
 
@@ -376,6 +383,10 @@ def test_dockerfile_defines_android_home_and_sdk_root() -> None:
     assert "GRPC_VERBOSITY=ERROR" in emu_text
     assert "GRPC_ENABLE_FORK_SUPPORT=0" in emu_text
     assert "oracles.py" not in emu_text
+    assert "setup._APPS" in emu_text
+    assert "OsmAndApp.MAP_NAMES" in emu_text
+    assert "apps.download_app_data" in emu_text
+    assert "2024.05.13-accessibility_forwarder.apk" in emu_text
 
 
 def test_client_py_handles_non_json_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -397,14 +408,27 @@ def test_client_py_handles_non_json_http_error(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_daemon_py_isolation_and_home_reset_guards() -> None:
+    import ast
+
     text = DAEMON_PY.read_text(encoding="utf-8")
     assert "ANDROID_HOME" in text
     assert "ANDROID_SDK_ROOT" in text
     assert '"/oracle"' not in text
     assert "import oracles" not in text
     assert '("127.0.0.1", 5000)' in text
+    assert '("0.0.0.0", bridge_port)' in text
     assert "start_on_home_screen" in text
+    assert "press_home_button" in text
     assert "hide_automation_ui()" in text
+    tree = ast.parse(text)
+    reset_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "reset"
+    ]
+    assert reset_calls == [], "daemon.py must never call env.reset()"
 
 
 # ---------------------------------------------------------------------------
