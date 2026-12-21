@@ -872,3 +872,25 @@ def test_matches_filter_missing_spa_index_no_typeerror(tmp_path):
     assert adapter._matches_filter({"_kind": "spa", "_id": "blb-spa-001"}, {"blb-spa-002"}) is False
     assert adapter._matches_filter({"_kind": "spa", "_id": "blb-spa-001", "_index": 1}, {"spa-001"}) is True
     assert adapter._matches_filter({"_kind": "spa", "_id": "blb-spa-001", "_index": 1}, {"spa-1"}) is True
+
+
+def test_parse_party_blb_spa_010_multiline_delimiters():
+    purchaser_raw = (
+        'Rushmore Investment III LLC (DE limited liability company) - the "US Buyer";\n'
+        '373978 B.C. ULC (British Columbia unlimited liability company) - the "CA Buyer"'
+    )
+    company_raw = (
+        'Meal Preparation, Inc. (Delaware corporation) -- the "US Company"\n'
+        'TBMP Canada Cashco ULC (British Columbia unlimited liability company) -- the "CA Company"\n'
+        'and together with any Transferred Subsidiaries, the "Group Companies"\n'
+        "The Transferred Subsidiaries meaning, the transfers and reorganizations that occurred prior to the date of the SPA"
+    )
+    p = blb_adapter.parse_party(purchaser_raw)
+    assert p["entity_type"] == "limited liability company; unlimited liability company"
+    assert p["jurisdiction"] == "DE; British Columbia"
+    assert ";;" not in p["name"]
+
+    c = blb_adapter.parse_party(company_raw)
+    assert c["entity_type"] == "corporation; unlimited liability company"
+    assert c["jurisdiction"] == "Delaware; British Columbia"
+    assert ";;" not in c["name"]

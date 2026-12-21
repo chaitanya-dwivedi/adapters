@@ -7,7 +7,7 @@
     "adapted_benchmark_size": 16,
     "parity_benchmark_size": 16,
     "number_of_runs": 3,
-    "notes": "Symmetric Scenario 2 parity on all 16 public BigLawBench tasks (6 BLB-Core + 10 BLB-Workflows SPA) using Harbor 0.26.0, codex@0.159.1, exact endpoint model ID openai/gpt-5.4 (reasoning_effort=low; no dated snapshot alias exposed), JUDGE_MODEL=gpt-5.4, and pinned parity fork chaitanya-dwivedi/biglaw-bench@aeae0f8 (aeae0f8c5c4b15e576c2b874d8bf2196982fb6fb). Audited blb-core-019's deterministic 800-word-minimum negative criterion across all saved parity answers (1,899-2,415 words each), confirming 0 penalty change.",
+    "notes": "Symmetric Scenario 2 parity on all 16 public BigLawBench tasks (6 BLB-Core + 10 BLB-Workflows SPA) using Harbor 0.26.0, codex@0.159.1, exact endpoint model ID openai/gpt-5.4 (reasoning_effort=low; no dated snapshot alias exposed), JUDGE_MODEL=gpt-5.4, and pinned parity fork chaitanya-dwivedi/biglaw-bench@16c1d8b (16c1d8b31dc82f4cc0293d3ffadef869fa841453). Audited blb-core-019's deterministic 800-word-minimum negative criterion across the 3 saved Harbor-side parity answers (1,899-2,415 words each; oracle 1,217 words), confirming 0 penalty change; original-side raw answer texts were written to ephemeral temp directories during parity runs and were not retained. Post-parity symmetric parser repair: fixed _parse_single_party() and parse_party() identically in adapter.py and parity_runner.py for blb-spa-010's multi-line purchaser and company fields (2/29 fields on 1/16 tasks); historical original_runs and harbor_runs arrays are preserved unmodified.",
     "original_parity_repo": "https://github.com/chaitanya-dwivedi/biglaw-bench",
     "adapter_pr": [
       "https://github.com/harbor-framework/adapters/pull/151"

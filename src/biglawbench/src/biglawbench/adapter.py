@@ -87,7 +87,7 @@ def reference_answer(rubric: str, prompt: str) -> str:
 
 
 def _parse_single_party(line: str) -> dict[str, str]:
-    line = re.sub(r'\s*-\s*the\s+"[^"]+"\s*$', "", line.strip()).rstrip(";,").strip()
+    line = re.sub(r'\s*-+\s*the\s+"[^"]+"\s*$', "", line.strip().rstrip(";,").strip()).rstrip(";,").strip()
     m = re.match(r"^(.*?)\s*\(([^()]+)\)\s*$", line)
     if m:
         name = m.group(1).strip().rstrip(",")
@@ -120,7 +120,7 @@ def parse_party(raw: str) -> dict[str, str]:
 
     # Multi-line party descriptions (e.g. multiple sellers or TreeHouse US/CA entities)
     parsed = [_parse_single_party(ln) for ln in lines]
-    names = "; ".join(lines)
+    names = "; ".join(ln.rstrip(";,").strip() for ln in lines)
     etypes = "; ".join(dict.fromkeys(p["entity_type"] for p in parsed if p["entity_type"] != "N/A"))
     jurs = "; ".join(dict.fromkeys(p["jurisdiction"] for p in parsed if p["jurisdiction"] != "N/A"))
     return {
