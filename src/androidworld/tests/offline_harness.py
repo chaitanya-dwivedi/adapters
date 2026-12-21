@@ -24,7 +24,7 @@ import tempfile
 import traceback
 from unittest import mock
 
-sys.path.insert(0, "/adapter/src/androidworld/task-template/environment/aw")
+sys.path.insert(0, "/adapter/src/androidworld/task-template/solution")
 sys.path.insert(0, "/adapter/src")
 from android_env.proto import adb_pb2  # noqa: E402
 

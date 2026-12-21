@@ -15,7 +15,7 @@ from pathlib import Path
 TEMPLATE_DIR = Path(__file__).parent / "task-template"
 TASKS_JSON = Path(__file__).parent / "tasks.json"
 
-# Oracle kinds (handlers + method in task-template/environment/aw/oracles.py KINDS).
+# Oracle kinds (handlers + method in task-template/solution/oracles.py KINDS).
 def _k(kind: str, *names: str) -> dict[str, str]:
     return {n: kind for n in names}
 
@@ -90,7 +90,7 @@ def _oracle_methods() -> dict[str, str]:
     """kind -> method (computed / injection / ui-script), read from the oracle module."""
     import importlib.util
 
-    p = TEMPLATE_DIR / "environment" / "aw" / "oracles.py"
+    p = TEMPLATE_DIR / "solution" / "oracles.py"
     spec = importlib.util.spec_from_file_location("aw_oracles", p)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -136,6 +136,8 @@ class AndroidWorldAdapter:
         self.split = split
 
     def _select(self) -> list[dict]:
+        if self.limit is not None and self.limit < 1:
+            raise ValueError(f"--limit must be >= 1, got {self.limit}")
         tasks = json.loads(TASKS_JSON.read_text())
         methods = _oracle_methods()
         for t in tasks:
@@ -149,6 +151,13 @@ class AndroidWorldAdapter:
         elif self.split != "full":
             raise ValueError(f"unknown split {self.split!r}")
         if self.task_ids:
+            valid_lookup = set()
+            for t in tasks:
+                valid_lookup.add(t["id"])
+                valid_lookup.add(t["name"].lower())
+            unknown = [x for x in self.task_ids if x.lower() not in valid_lookup]
+            if unknown:
+                raise ValueError(f"Unknown --task-ids: {', '.join(sorted(set(unknown)))}")
             wanted = {x.lower() for x in self.task_ids}
             tasks = [t for t in tasks if t["id"] in wanted or t["name"].lower() in wanted]
         if self.limit is not None:
@@ -167,7 +176,11 @@ class AndroidWorldAdapter:
                 print(f"skip existing {dest}")
                 return
             shutil.rmtree(dest)
-        shutil.copytree(TEMPLATE_DIR, dest)
+        shutil.copytree(
+            TEMPLATE_DIR,
+            dest,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
         answer_task = t["family"] == ANSWER_FAMILY
         answer_note = (
             "- This task asks a question. Write ONLY your final answer, exactly in the format "
@@ -189,12 +202,34 @@ class AndroidWorldAdapter:
         for rel in ("task.toml", "instruction.md"):
             p = dest / rel
             p.write_text(self._render(p.read_text(), m))
-        spec = {
+
+        task_meta = {
+            "name": t["name"],
+            "family": t["family"],
+            "seed": t["seed"],
+            "goal": t["goal"],
+            "complexity": t["complexity"],
+            "answer_task": answer_task,
+            "start_on_home_screen": bool(t.get("start_on_home_screen", True)),
+        }
+        (dest / "environment" / "task_meta.json").write_text(
+            json.dumps(task_meta, ensure_ascii=False, indent=1) + "\n"
+        )
+
+        emulator_spec = {
             k: t[k]
             for k in ("name", "module", "family", "seed", "goal", "complexity", "params_pickle_b64", "params_repr")
         }
-        spec.update(oracle=t["oracle"], oracle_method=t["oracle_method"], answer_task=answer_task)
-        (dest / "environment" / "task_spec.json").write_text(json.dumps(spec, ensure_ascii=False, indent=1) + "\n")
+        emulator_spec["answer_task"] = answer_task
+        (dest / "environment" / "emulator" / "task_spec.json").write_text(
+            json.dumps(emulator_spec, ensure_ascii=False, indent=1) + "\n"
+        )
+
+        oracle_spec = dict(emulator_spec)
+        oracle_spec.update(oracle=t["oracle"], oracle_method=t["oracle_method"])
+        (dest / "solution" / "oracle_spec.json").write_text(
+            json.dumps(oracle_spec, ensure_ascii=False, indent=1) + "\n"
+        )
 
     def run(self) -> None:
         self.output_dir.mkdir(parents=True, exist_ok=True)

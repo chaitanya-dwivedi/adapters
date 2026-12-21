@@ -1,10 +1,11 @@
 #!/bin/bash
-# Verifier: asks the in-container AndroidWorld daemon to run the task's own
-# `is_successful` check (the original benchmark evaluation) and writes the reward.
+# Separate verifier entrypoint: strictly validates the sidecar-collected score
+# payload (and /workspace/answer.txt for IR tasks) and writes reward.txt only on
+# valid grading. Exits non-zero without writing reward.txt on any verifier failure.
+set -euo pipefail
 mkdir -p /logs/verifier
-echo 0 > /logs/verifier/reward.txt
-/opt/aw/boot.sh || true
-out=$(python3 /opt/aw/client.py score)
-echo "$out"
-score=$(python3 -c "import json,sys; print(json.loads(sys.argv[1])['score'])" "$out")
-echo "$score" > /logs/verifier/reward.txt
+rm -f /logs/verifier/reward.txt
+exec python3 /tests/grade.py \
+  --score-file /var/run/aw/score.json \
+  --answer-file /workspace/answer.txt \
+  --out /logs/verifier/reward.txt

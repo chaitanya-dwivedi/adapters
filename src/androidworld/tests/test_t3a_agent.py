@@ -38,10 +38,19 @@ for p in (str(ADAPTER_SRC), str(REPO_ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from harbor.agents.base import BaseAgent  # noqa: E402
-from harbor.agents.factory import AgentFactory  # noqa: E402
-from harbor.models.agent.context import AgentContext  # noqa: E402
-from harbor.utils.trajectory_validator import TrajectoryValidator  # noqa: E402
+try:
+    from harbor.agents.base import BaseAgent  # noqa: E402
+    from harbor.agents.factory import AgentFactory  # noqa: E402
+    from harbor.models.agent.context import AgentContext  # noqa: E402
+    from harbor.utils.trajectory_validator import TrajectoryValidator  # noqa: E402
+
+    _HAS_HARBOR = True
+except ImportError:
+    BaseAgent = Any  # type: ignore[misc,assignment]
+    AgentFactory = Any  # type: ignore[misc,assignment]
+    AgentContext = Any  # type: ignore[misc,assignment]
+    TrajectoryValidator = Any  # type: ignore[misc,assignment]
+    _HAS_HARBOR = False
 
 from androidworld.adapter import AndroidWorldAdapter, parity_subset  # noqa: E402
 from androidworld.agents import (  # noqa: E402
@@ -49,7 +58,6 @@ from androidworld.agents import (  # noqa: E402
     GUIDANCE,
     PROMPT_PREFIX,
     SUMMARIZATION_PROMPT_TEMPLATE,
-    T3AAgent,
     T3ALlmClient,
     action_selection_prompt,
     allocate_step_budget,
@@ -60,7 +68,16 @@ from androidworld.agents import (  # noqa: E402
 )
 from androidworld.agents import env_bridge  # noqa: E402
 from androidworld.agents.t3a_core import BoundingBox, JSONAction, UIElement  # noqa: E402
-from original_parity_runner import run_parity  # noqa: E402
+
+if _HAS_HARBOR:
+    from androidworld.agents import T3AAgent  # noqa: E402
+else:
+    T3AAgent = Any  # type: ignore[misc,assignment]
+
+try:
+    from original_parity_runner import run_parity  # noqa: E402
+except ImportError:
+    run_parity = None  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -70,6 +87,8 @@ from original_parity_runner import run_parity  # noqa: E402
 
 def _load_upstream_t3a_module(monkeypatch: pytest.MonkeyPatch):
     """Import upstream ref/android_world t3a.py with lightweight stubs for android_env."""
+    if not UPSTREAM_T3A_PY.is_file() or not UPSTREAM_M3A_UTILS_PY.is_file():
+        pytest.skip(f"Upstream ref/android_world checkout not present at {UPSTREAM_T3A_PY.parent}")
 
     class _DummyEnv:
         pass
@@ -636,6 +655,7 @@ class _FakeDockerEnvironment:
 
 
 def test_harbor_agent_factory_instantiation_and_capabilities(tmp_path: Path) -> None:
+    pytest.importorskip("harbor")
     assert issubclass(T3AAgent, BaseAgent)
     assert T3AAgent.capabilities.atif is True
     assert T3AAgent.capabilities.base_url is True
@@ -660,6 +680,7 @@ def test_t3a_agent_and_upstream_t3a_produce_identical_prompts_and_actions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pytest.importorskip("harbor")
     async def _run() -> None:
         upstream_t3a, upstream_rep, _ = _load_upstream_t3a_module(monkeypatch)
 
@@ -778,6 +799,8 @@ def test_t3a_agent_and_upstream_t3a_produce_identical_prompts_and_actions(
         )
         ctx = AgentContext()
         await hb_agent.setup(hb_env)  # type: ignore[arg-type]
+        assert any("/opt/aw/wait_for_emulator.sh" in cmd for cmd in hb_env.exec_commands)
+        assert not any("/opt/aw/boot.sh" in cmd or "/opt/aw/client.py" in cmd for cmd in hb_env.exec_commands)
         await hb_agent.run("Wrapper instruction ignored in favor of task_spec goal", hb_env, ctx)  # type: ignore[arg-type]
 
         # Exact prompt parity at every action selection and summarization call!
@@ -816,6 +839,7 @@ def test_t3a_agent_handles_edge_cases_and_turn_limit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pytest.importorskip("harbor")
     async def _run() -> None:
         states = [
             (
@@ -876,6 +900,7 @@ def test_t3a_agent_safety_classifier_triggers_infeasible(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pytest.importorskip("harbor")
     async def _run() -> None:
         states = [((1080, 2400), [])]
 
@@ -964,11 +989,11 @@ def test_env_bridge_answer_action_writes_workspace_answer_file(
         ]
     )
     answer_file = tmp_path / "answer.txt"
-    spec_file = tmp_path / "task_spec.json"
-    spec_file.write_text(json.dumps({"goal": "Q?", "complexity": 1.0}), encoding="utf-8")
+    meta_file = tmp_path / "task_meta.json"
+    meta_file.write_text(json.dumps({"goal": "Q?", "complexity": 1.0}), encoding="utf-8")
 
     monkeypatch.setattr(env_bridge, "ANSWER_FILE", answer_file)
-    monkeypatch.setattr(env_bridge, "TASK_SPEC_PATH", spec_file)
+    monkeypatch.setattr(env_bridge, "TASK_META_PATH", meta_file)
     monkeypatch.setattr(env_bridge, "_ENV", fake_env)
 
     reset_res = env_bridge._handle_reset({"go_home": True})
@@ -990,6 +1015,8 @@ def test_env_bridge_answer_action_writes_workspace_answer_file(
 
 
 def test_parity_runner_loads_exact_35_tasks_and_recipe_seed_index_1() -> None:
+    if run_parity is None:
+        pytest.skip("External original_parity_runner is not present in standalone adapters clone")
     adapter_tasks = AndroidWorldAdapter(Path("/tmp/unused"), split="parity")._select()
     runner_tasks = run_parity.load_task_entries(TASKS_JSON, split="parity")
 
@@ -1052,6 +1079,8 @@ def test_parity_runner_loads_exact_35_tasks_and_recipe_seed_index_1() -> None:
 
 
 def test_parity_runner_dry_run_cli(capsys: pytest.CaptureFixture[str]) -> None:
+    if run_parity is None:
+        pytest.skip("External original_parity_runner is not present in standalone adapters clone")
     rc = run_parity.main(
         [
             "--model",

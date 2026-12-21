@@ -31,16 +31,19 @@ TESTS_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = TESTS_DIR.parent
 ADAPTER_SRC = PROJECT_DIR / "src"
 REPO_ROOT = PROJECT_DIR.parents[2]
-AW_DIR = ADAPTER_SRC / "androidworld" / "task-template" / "environment" / "aw"
-DOCKERFILE_PATH = ADAPTER_SRC / "androidworld" / "task-template" / "environment" / "Dockerfile"
+TEMPLATE_DIR = ADAPTER_SRC / "androidworld" / "task-template"
+AW_DIR = TEMPLATE_DIR / "environment" / "emulator" / "aw"
+SOLUTION_DIR = TEMPLATE_DIR / "solution"
+DOCKERFILE_PATH = TEMPLATE_DIR / "environment" / "Dockerfile"
+EMU_DOCKERFILE_PATH = TEMPLATE_DIR / "environment" / "emulator" / "Dockerfile"
 BOOT_SH = AW_DIR / "boot.sh"
-ORACLES_PY = AW_DIR / "oracles.py"
+ORACLES_PY = SOLUTION_DIR / "oracles.py"
 DAEMON_PY = AW_DIR / "daemon.py"
 CLIENT_PY = AW_DIR / "client.py"
 TASKS_JSON = ADAPTER_SRC / "androidworld" / "tasks.json"
 REF_AW_ROOT = REPO_ROOT / "ref" / "android_world"
 
-for p in (str(ADAPTER_SRC), str(AW_DIR)):
+for p in (str(ADAPTER_SRC), str(SOLUTION_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -183,7 +186,10 @@ def _install_upstream_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, types.
 
 
 def _load_ref_module(mod_name: str, rel_path: str, monkeypatch: pytest.MonkeyPatch):
-    spec = importlib.util.spec_from_file_location(mod_name, REF_AW_ROOT / rel_path)
+    target = REF_AW_ROOT / rel_path
+    if not target.is_file():
+        pytest.skip(f"Upstream ref/android_world checkout not present at {target}")
+    spec = importlib.util.spec_from_file_location(mod_name, target)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, mod_name, mod)
@@ -220,8 +226,12 @@ def test_boot_sh_syntax_and_hardening_guards() -> None:
     res = subprocess.run(["bash", "-n", str(BOOT_SH)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
 
-    # Must use bracket trick in pgrep, wait-for-device after adb root, and check boot_completed
+    # Must use bracket trick in pgrep, auto-restarting adb -a server, gRPC socat proxy (never 5000),
+    # wait-for-device after adb root, and check boot_completed
     assert 'pgrep -f "[a]w/daemon.py"' in text
+    assert "adb -a -P 5037 nodaemon server" in text
+    assert "TCP-LISTEN:18554,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:8554" in text
+    assert "5000" not in text.split("\n", 5)[-1] or "127.0.0.1:5000" not in text
     assert "adb root" in text
     assert "adb wait-for-device" in text
     assert text.index("adb root") < text.index("adb wait-for-device")
@@ -235,15 +245,20 @@ def test_boot_sh_syntax_and_hardening_guards() -> None:
 
 
 def test_boot_sh_executes_wait_for_device_after_adb_root_with_mock_binaries(tmp_path: Path) -> None:
+    import signal
+
     # Create a sandboxed copy of boot.sh pointing logs/pid/lock into tmp_path
     logs_dir = tmp_path / "logs_aw"
+    run_dir = tmp_path / "var_run_aw"
+    adb_pid_file = tmp_path / "aw_adb_server.pid"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     call_log = tmp_path / "adb_calls.log"
+    socat_log = tmp_path / "socat_calls.log"
     daemon_py = tmp_path / "daemon.py"
     daemon_py.write_text("import time; time.sleep(0.05)\n", encoding="utf-8")
 
-    # Fake adb, emulator, pgrep
+    # Fake adb, emulator, pgrep, flock, socat
     adb_script = bin_dir / "adb"
     adb_script.write_text(
         f"""#!/bin/bash
@@ -267,13 +282,17 @@ esac
     pgrep_script.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
     flock_script = bin_dir / "flock"
     flock_script.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-    for p in (adb_script, emu_script, pgrep_script, flock_script):
+    socat_script = bin_dir / "socat"
+    socat_script.write_text(f'#!/bin/bash\necho "$*" >> "{socat_log}"\nexit 0\n', encoding="utf-8")
+    for p in (adb_script, emu_script, pgrep_script, flock_script, socat_script):
         p.chmod(0o755)
 
     patched_boot = tmp_path / "boot_test.sh"
     body = BOOT_SH.read_text(encoding="utf-8")
     body = body.replace("/logs/aw", str(logs_dir))
+    body = body.replace("/var/run/aw", str(run_dir))
     body = body.replace("/tmp/aw_boot.lock", str(tmp_path / "aw_boot.lock"))
+    body = body.replace("/tmp/aw_adb_server.pid", str(adb_pid_file))
     body = body.replace("/opt/aw/daemon.py", str(daemon_py))
     patched_boot.write_text(body, encoding="utf-8")
     patched_boot.chmod(0o755)
@@ -281,24 +300,38 @@ esac
     env = os.environ.copy()
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
     env["ANDROID_HOME"] = str(tmp_path / "android_sdk")
-    if not Path("/dev/kvm").exists():
-        res_fail = subprocess.run(["bash", str(patched_boot)], env=env, capture_output=True, text=True, check=False)
-        assert res_fail.returncode == 1
-        assert "ANDROIDWORLD_ALLOW_TCG=1" in res_fail.stderr
-        assert "ANDROIDWORLD_ALLOW_TCG=1" in (logs_dir / "boot.log").read_text(encoding="utf-8")
+    try:
+        if not Path("/dev/kvm").exists():
+            res_fail = subprocess.run(["bash", str(patched_boot)], env=env, capture_output=True, text=True, check=False)
+            assert res_fail.returncode == 1
+            assert "ANDROIDWORLD_ALLOW_TCG=1" in res_fail.stderr
+            assert "ANDROIDWORLD_ALLOW_TCG=1" in (logs_dir / "boot.log").read_text(encoding="utf-8")
 
-    env["ANDROIDWORLD_ALLOW_TCG"] = "1"
-    res = subprocess.run(["bash", str(patched_boot)], env=env, capture_output=True, text=True, check=False)
-    assert res.returncode == 0, res.stderr
-    if not Path("/dev/kvm").exists():
-        assert "accel='-accel off -qemu -accel tcg,thread=multi'" in (logs_dir / "boot.log").read_text(encoding="utf-8")
+        env["ANDROIDWORLD_ALLOW_TCG"] = "1"
+        res = subprocess.run(["bash", str(patched_boot)], env=env, capture_output=True, text=True, check=False)
+        assert res.returncode == 0, res.stderr
+        if not Path("/dev/kvm").exists():
+            assert "accel='-accel off -qemu -accel tcg,thread=multi'" in (logs_dir / "boot.log").read_text(encoding="utf-8")
 
-    calls = call_log.read_text(encoding="utf-8").splitlines()
-    root_idx = next(i for i, c in enumerate(calls) if c == "root")
-    wait_idx = next(i for i, c in enumerate(calls) if c == "wait-for-device")
-    settings_idx = next(i for i, c in enumerate(calls) if "settings put global" in c)
-    assert root_idx < wait_idx < settings_idx
-    assert (logs_dir / "boot.log").exists()
+        calls = call_log.read_text(encoding="utf-8").splitlines()
+        root_idx = next(i for i, c in enumerate(calls) if c == "root")
+        wait_idx = next(i for i, c in enumerate(calls) if c == "wait-for-device")
+        settings_idx = next(i for i, c in enumerate(calls) if "settings put global" in c)
+        assert root_idx < wait_idx < settings_idx
+        assert (logs_dir / "boot.log").exists()
+        import time
+
+        for _ in range(40):
+            if socat_log.is_file() and socat_log.read_text(encoding="utf-8").strip():
+                break
+            time.sleep(0.05)
+        assert "TCP-LISTEN:18554,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:8554" in socat_log.read_text(encoding="utf-8")
+    finally:
+        if adb_pid_file.is_file():
+            try:
+                os.kill(int(adb_pid_file.read_text(encoding="utf-8").strip()), signal.SIGTERM)
+            except (ProcessLookupError, ValueError):
+                pass
 
 
 def test_docker_compose_yaml_passes_kvm_and_healthcheck() -> None:
@@ -307,21 +340,42 @@ def test_docker_compose_yaml_passes_kvm_and_healthcheck() -> None:
     text = compose_path.read_text(encoding="utf-8")
     assert "/dev/kvm" in text
     assert "privileged: true" not in text
+    assert "cap_add" not in text
     assert "ANDROIDWORLD_ALLOW_TCG" in text
     assert "http://127.0.0.1:5000/ready" in text
+    assert "AW_EMULATOR_HOST: emulator" in text
+    assert "service_healthy" in text
 
 
 def test_dockerfile_defines_android_home_and_sdk_root() -> None:
-    text = DOCKERFILE_PATH.read_text(encoding="utf-8")
-    assert "ENV ANDROID_HOME=/opt/android" in text
-    assert "ENV ANDROID_SDK_ROOT=/opt/android" in text
-    assert "${ANDROID_HOME}/platform-tools" in text
-    assert "${ANDROID_HOME}/emulator" in text
-    assert "Pillow==" in text
-    assert "websocket-client==" in text
-    assert "hw.keyboard = yes" in text
-    assert "GRPC_VERBOSITY=ERROR" in text
-    assert "GRPC_ENABLE_FORK_SUPPORT=0" in text
+    # Main agent Dockerfile: lightweight, no AVD/KVM/secrets
+    main_text = DOCKERFILE_PATH.read_text(encoding="utf-8")
+    assert "ENV ANDROID_HOME=/opt/android" in main_text
+    assert "ENV ANDROID_SDK_ROOT=/opt/android" in main_text
+    assert "${ANDROID_HOME}/platform-tools" in main_text
+    assert "Pillow==" in main_text
+    assert "websocket-client==" in main_text
+    assert "socat" in main_text
+    assert "task_meta.json" in main_text
+    assert "task_spec.json" not in main_text
+    assert "oracles.py" not in main_text
+    assert "daemon.py" not in main_text
+    assert "GRPC_VERBOSITY=ERROR" in main_text
+    assert "GRPC_ENABLE_FORK_SUPPORT=0" in main_text
+
+    # Emulator sidecar Dockerfile: full SDK + AVD + socat, no oracles.py
+    emu_text = EMU_DOCKERFILE_PATH.read_text(encoding="utf-8")
+    assert "ENV ANDROID_HOME=/opt/android" in emu_text
+    assert "ENV ANDROID_SDK_ROOT=/opt/android" in emu_text
+    assert "${ANDROID_HOME}/platform-tools" in emu_text
+    assert "${ANDROID_HOME}/emulator" in emu_text
+    assert "socat" in emu_text
+    assert "Pillow==" in emu_text
+    assert "websocket-client==" in emu_text
+    assert "hw.keyboard = yes" in emu_text
+    assert "GRPC_VERBOSITY=ERROR" in emu_text
+    assert "GRPC_ENABLE_FORK_SUPPORT=0" in emu_text
+    assert "oracles.py" not in emu_text
 
 
 def test_client_py_handles_non_json_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -339,13 +393,18 @@ def test_client_py_handles_non_json_http_error(monkeypatch: pytest.MonkeyPatch) 
     code, body = client_mod.call("/score", "POST")
     assert code == 502
     assert body == {"error": "upstream text error"}
+    assert "oracle" not in CLIENT_PY.read_text(encoding="utf-8")
 
 
-def test_daemon_py_uses_android_home_fallback_and_guarded_sys_path() -> None:
+def test_daemon_py_isolation_and_home_reset_guards() -> None:
     text = DAEMON_PY.read_text(encoding="utf-8")
     assert "ANDROID_HOME" in text
     assert "ANDROID_SDK_ROOT" in text
-    assert 'if "/opt/aw" not in sys.path:' in text
+    assert '"/oracle"' not in text
+    assert "import oracles" not in text
+    assert '("127.0.0.1", 5000)' in text
+    assert "start_on_home_screen" in text
+    assert "hide_automation_ui()" in text
 
 
 # ---------------------------------------------------------------------------

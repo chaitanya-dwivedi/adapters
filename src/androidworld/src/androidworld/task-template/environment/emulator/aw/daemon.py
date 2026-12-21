@@ -1,14 +1,15 @@
-"""In-container AndroidWorld daemon.
+"""Isolated sidecar AndroidWorld daemon (bound strictly to 127.0.0.1:5000).
 
 Holds the AndroidWorld `env` and the instantiated task object (many `is_successful`
 implementations depend on state captured during `initialize_task`, so init and scoring
-must happen in the same process). Endpoints (localhost:5000):
+must happen in the same process). Endpoints (127.0.0.1:5000 only):
   GET  /ready   -> 200 once the emulator is up and task.initialize_task() has finished
-  POST /score   -> {"score": float}  (runs task.is_successful; reads /workspace/answer.txt
-                   into env.interaction_cache for answer-style tasks)
-  POST /oracle  -> runs the reference (UI-free) solution from oracles.py
+  POST /score   -> for state tasks:  {"mode": "state", "score": float}
+                   for answer tasks: {"mode": "answer", "match_types": [...],
+                                      "tolerance": float|None, "expected_answers": [...]}
 """
 import base64
+import datetime
 import json
 import os
 import pickle
@@ -19,20 +20,29 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-SPEC = json.loads(Path("/opt/aw/task_spec.json").read_text())
-ANSWER_FILE = Path("/workspace/answer.txt")
+TASK_SPEC_PATH = Path("/opt/aw/task_spec.json")
 APPS_MARKER = Path("/opt/aw/.apps_ready")
+SPEC = None
 STATE = {"ready": False, "error": None, "env": None, "task": None}
 LOCK = threading.Lock()
+DATE_FORMAT = "%B %d %Y"
 
 
-def _build_task():
+def _get_spec() -> dict:
+    global SPEC
+    if SPEC is None:
+        SPEC = json.loads(TASK_SPEC_PATH.read_text(encoding="utf-8"))
+    return SPEC
+
+
+def _build_task(spec: dict | None = None):
     # NB: information-retrieval classes are created dynamically (cls.__module__ == "abc"),
     # so look classes up through the upstream registry rather than by module path.
     from android_world import registry
 
-    cls = registry.TaskRegistry().get_registry("android_world")[SPEC["name"]]
-    params = pickle.loads(base64.b64decode(SPEC["params_pickle_b64"]))
+    spec = spec or _get_spec()
+    cls = registry.TaskRegistry().get_registry("android_world")[spec["name"]]
+    params = pickle.loads(base64.b64decode(spec["params_pickle_b64"]))
     return cls(params)
 
 
@@ -40,6 +50,7 @@ def _init():
     try:
         from android_world.env import env_launcher
 
+        spec = _get_spec()
         first = not APPS_MARKER.exists()
         sdk_root = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "/opt/android"
         adb_path = shutil.which("adb") or os.path.join(sdk_root, "platform-tools", "adb")
@@ -51,9 +62,11 @@ def _init():
         )
         if first:
             APPS_MARKER.touch()
-        task = _build_task()
-        assert task.goal == SPEC["goal"], "goal mismatch vs. exported spec"
+        task = _build_task(spec)
+        assert task.goal == spec["goal"], "goal mismatch vs. exported spec"
         task.initialize_task(env)
+        env.reset(go_home=bool(getattr(task, "start_on_home_screen", True)))
+        env.hide_automation_ui()
         STATE.update(env=env, task=task, ready=True)
         print("[aw-daemon] ready", flush=True)
     except Exception:  # noqa: BLE001
@@ -61,21 +74,46 @@ def _init():
         print(STATE["error"], file=sys.stderr, flush=True)
 
 
-def _score():
+def _fmt_expected_answer(a) -> str:
+    if isinstance(a, datetime.datetime):
+        return a.strftime(DATE_FORMAT + " %H:%M")
+    if isinstance(a, datetime.date):
+        return a.strftime(DATE_FORMAT)
+    if isinstance(a, datetime.time):
+        return a.strftime("%H:%M")
+    if isinstance(a, float):
+        return str(int(a)) if a == int(a) else repr(a)
+    return str(a)
+
+
+def _score() -> dict:
+    spec = _get_spec()
     env, task = STATE["env"], STATE["task"]
-    if SPEC.get("answer_task"):
-        env.interaction_cache = (
-            ANSWER_FILE.read_text().strip() if ANSWER_FILE.exists() else ""
+    if spec.get("answer_task"):
+        from android_world.task_evals.information_retrieval import proto_utils
+        from android_world.task_evals.information_retrieval.proto import task_pb2
+
+        expectations = list(task.task.success_criteria.expectations)
+        match_types = [
+            task_pb2.Expectation.MatchType.Name(exp.match_type)
+            for exp in expectations
+        ]
+        tolerance = (
+            float(expectations[0].tolerance)
+            if expectations and expectations[0].HasField("tolerance")
+            else None
         )
-    return float(task.is_successful(env))
-
-
-def _oracle():
-    if "/opt/aw" not in sys.path:
-        sys.path.insert(0, "/opt/aw")
-    import oracles
-
-    return oracles.run(STATE["env"], STATE["task"], SPEC)
+        expected_answers = [
+            _fmt_expected_answer(a)
+            for a in proto_utils.get_expected_answer(task.task)
+        ]
+        return {
+            "mode": "answer",
+            "match_types": match_types,
+            "tolerance": tolerance,
+            "expected_answers": expected_answers,
+        }
+    return {"mode": "state", "score": float(task.is_successful(env))}
 
 
 class H(BaseHTTPRequestHandler):
@@ -100,9 +138,7 @@ class H(BaseHTTPRequestHandler):
         try:
             with LOCK:
                 if self.path == "/score":
-                    return self._send(200, {"score": _score()})
-                if self.path == "/oracle":
-                    return self._send(200, {"result": _oracle()})
+                    return self._send(200, _score())
         except Exception:  # noqa: BLE001
             return self._send(500, {"error": traceback.format_exc()})
         self._send(404, {})
@@ -112,5 +148,6 @@ class H(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    _get_spec()
     threading.Thread(target=_init, daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", 5000), H).serve_forever()

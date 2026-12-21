@@ -7,7 +7,14 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
-agent = ["harbor>=0.26.0"]
+agent = ["harbor>=0.30.0"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pillow>=10.4.0",
+    "harbor>=0.30.0",
+]
 
 [project.scripts]
 androidworld = "androidworld.main:main"

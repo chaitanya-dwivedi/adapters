@@ -1,9 +1,12 @@
 services:
-  main:
+  emulator:
+    build:
+      context: ./emulator
     devices:
       - /dev/kvm
     environment:
       ANDROIDWORLD_ALLOW_TCG: "${ANDROIDWORLD_ALLOW_TCG:-0}"
+    command: ["sh", "-c", "sleep infinity"]
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:5000/ready >/dev/null"]
       interval: 10s
@@ -11,3 +14,14 @@ services:
       retries: 60
       start_period: 300s
     stop_grace_period: 1m
+
+  main:
+    build:
+      context: .
+    depends_on:
+      emulator:
+        condition: service_healthy
+    environment:
+      AW_EMULATOR_HOST: emulator
+      AW_EMULATOR_ADB_PORT: "5037"
+      AW_EMULATOR_GRPC_PORT: "18554"

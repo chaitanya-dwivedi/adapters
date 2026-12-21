@@ -139,7 +139,7 @@ class T3AAgent(BaseAgent):
         )
         await self._exec_checked(
             environment,
-            "/opt/aw/boot.sh || true; python3 /opt/aw/client.py wait",
+            "/opt/aw/wait_for_emulator.sh",
             timeout_sec=1500,
         )
         port = int(self.options.bridge_port)

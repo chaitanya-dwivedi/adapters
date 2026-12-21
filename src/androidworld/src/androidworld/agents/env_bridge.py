@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-TASK_SPEC_PATH = Path("/opt/aw/task_spec.json")
+TASK_META_PATH = Path("/opt/aw/task_meta.json")
 ANSWER_FILE = Path("/workspace/answer.txt")
 DEFAULT_PORT = 5001
 DEFAULT_HOST = "127.0.0.1"
@@ -37,8 +37,8 @@ def _resolve_adb_path() -> str:
 
 
 def _load_task_spec() -> dict[str, Any]:
-    if TASK_SPEC_PATH.exists():
-        return json.loads(TASK_SPEC_PATH.read_text(encoding="utf-8"))
+    if TASK_META_PATH.exists():
+        return json.loads(TASK_META_PATH.read_text(encoding="utf-8"))
     return {}
 
 

@@ -1,6 +1,6 @@
 ## AndroidWorld → Harbor Adapter
 
-> **Status: Oracle-verified (`116/116`), Parity Pending.** All **116/116** deterministic oracles are verified live on a Pixel 6 / Android 13 (API 33) emulator (`arm64-v8a` native HVF), and **39/39** offline unit/parity tests pass. Harbor `linux/amd64` container parity experiments are pending Harbor team sign-off and a KVM-enabled `x86_64` Linux host.
+> **Status: Oracle-verified (`116/116`), Parity Pending.** All **116/116** deterministic oracles are verified live on a Pixel 6 / Android 13 (API 33) emulator (`arm64-v8a` native HVF), and **42/42** offline unit/isolation/parity tests pass. Harbor `linux/amd64` container parity experiments are pending Harbor team sign-off and a KVM-enabled `x86_64` Linux host.
 
 ## Overview
 
@@ -17,8 +17,12 @@ A functional Android environment + benchmark for autonomous agents from Google R
 ## Adapter Features
 
 - Task list/params exported once from upstream (pinned commit `55ddaf5e`) into `tasks.json` by `scripts/export_tasks.py`; generation itself needs no emulator.
-- One self-contained Docker image per task: Android SDK + API-33 `google_apis` x86_64 AVD + upstream `android_world` (pinned), plus a small in-container daemon (`environment/aw/daemon.py`) that boots the emulator, runs the upstream `initialize_task`, and later runs the upstream `is_successful` **in the same process** (several checkers depend on state captured at init).
-- Verifier = original checker (unchanged) via `tests/test.sh` -> daemon `/score`.
+- Isolated multi-container evaluation (Harbor `>= 0.30.0` `environment_mode = "separate"` + `[[verifier.collect]]`):
+  - `emulator` sidecar (`environment/emulator/`): Android SDK + API-33 `google_apis` x86_64 AVD + upstream `android_world` (pinned) + in-sidecar scoring daemon (`aw/daemon.py` bound strictly to `127.0.0.1:5000`, unreachable from `main`). Exposes only ADB (`5037`) and emulator gRPC (`18554`) to the Compose network.
+  - `main` agent container (`environment/Dockerfile`): lightweight image with `adb` (`platform-tools`), `android_world`, loopback tunnels to the `emulator` sidecar, and sanitized `task_meta.json` only (no `task_spec.json`, no `oracles.py`, no `daemon.py`).
+  - `solution/` (`oracles.py`, `run_oracle.py`, `oracle_spec.json`, `solve.sh`): uploaded ONLY when running `-a oracle`.
+  - Separate verifier (`tests/Dockerfile`, `tests/test.sh`, `tests/grade.py`): lightweight container that grades the sidecar-collected `/var/run/aw/score.json` (and `/workspace/answer.txt` for IR tasks) without booting a second emulator.
+- Verifier = original checker (unchanged) via `[[verifier.collect]]` sidecar scoring + strict separate verifier validation.
 - Oracle = UI-free reference solutions, see below.
 - Scenario 3 Parity Agent = `T3AAgent` (`import_path: androidworld.agents:T3AAgent` under `src/androidworld/agents/`), porting upstream `T3A` prompts, accessibility-tree observation formatting, and JSON action execution over `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` with pinned dated models.
 - `--split full|parity`.
@@ -33,22 +37,34 @@ Upstream ships **no oracle/reference solutions**. This adapter provides a determ
 | `injection` | 76 | end state written directly (adb settings/files, app SQLite DBs, GPX files, generated media files), i.e. the result of the UI work with the UI bypassed, using the same seed-fixed params |
 | `ui-script` | 15 | deterministic scripted UI/automation: clock, contacts, SMS (upstream helpers), browser games (Chrome DevTools), Markor+SMS |
 
-Live emulator verification on Pixel 6 / API 33 (`arm64-v8a` HVF): **116/116** tasks pass the real upstream `initialize_task -> oracle -> is_successful == 1.0` loop (`114/116` in the full sequential sweep + `2/2` VLC tasks under both `--setup` and `--no-setup`). Offline verification (`tests/offline_harness.py` + `tests/test_oracle_static.py`): `68` state tasks pass on a fake device, `25/25` IR answers are accepted, and all `116/116` oracle handlers and `T3AAgent` prompts/actions are unit-tested (**39/39** pytest).
+Live emulator verification on Pixel 6 / API 33 (`arm64-v8a` HVF): **116/116** tasks pass the real upstream `initialize_task -> oracle -> is_successful == 1.0` loop (`114/116` in the full sequential sweep + `2/2` VLC tasks under both `--setup` and `--no-setup`). Offline verification (`tests/offline_harness.py` + `tests/test_oracle_static.py` + `tests/test_isolation_and_verifier.py`): `68` state tasks pass on a fake device, `25/25` IR answers are accepted, and all `116/116` oracle handlers, isolation/verifier checks, and `T3AAgent` prompts/actions are unit-tested (**42/42** pytest).
 
 ## Generated Task Structure
 
 ```
 androidworld/
-├── {task_id}/                    # kebab-case upstream class name, e.g. markor-create-folder
-│   ├── task.toml                 # name = google-research/androidworld__{task_id}
-│   ├── instruction.md            # goal + adb how-to (+ answer-file note for QA tasks)
+├── {task_id}/                      # kebab-case upstream class name, e.g. markor-create-folder
+│   ├── task.toml                   # environment_mode = "separate", [[verifier.collect]], sidecar artifacts
+│   ├── instruction.md              # goal + adb how-to (+ answer-file note for QA tasks)
 │   ├── environment/
-│   │   ├── Dockerfile            # linux/amd64, Android SDK + AVD (hw.keyboard=yes) + android_world
-│   │   ├── docker-compose.yaml   # mounts /dev/kvm and exposes /ready healthcheck
-│   │   ├── task_spec.json        # class name, seed, pickled params, oracle kind
-│   │   └── aw/                   # daemon.py, client.py, oracles.py, boot.sh, entrypoint.sh
-│   ├── solution/solve.sh         # oracle (calls daemon /oracle)
-│   └── tests/test.sh             # calls daemon /score, writes reward
+│   │   ├── Dockerfile              # lightweight `main` agent image (adb + android_world + socat; no secrets)
+│   │   ├── docker-compose.yaml     # isolated `emulator` sidecar (/dev/kvm + /ready healthcheck) + `main`
+│   │   ├── agent_entrypoint.sh     # loopback ADB/gRPC tunnels to `emulator` sidecar
+│   │   ├── wait_for_emulator.sh    # idempotent tunnel + `adb get-state` readiness check
+│   │   ├── task_meta.json          # sanitized metadata only (goal, name, seed, complexity, answer_task)
+│   │   └── emulator/               # sidecar build context (unreachable from `main`)
+│   │       ├── Dockerfile          # linux/amd64, Android SDK + AVD (hw.keyboard=yes) + android_world
+│   │       ├── task_spec.json      # class name, seed, pickled params (no oracle code)
+│   │       └── aw/                 # daemon.py (127.0.0.1:5000 only), client.py, boot.sh, entrypoint.sh
+│   ├── solution/                   # uploaded ONLY when `-a oracle` runs
+│   │   ├── solve.sh                # runs run_oracle.py against the emulator sidecar
+│   │   ├── run_oracle.py           # standalone oracle entrypoint
+│   │   ├── oracles.py              # deterministic reference solutions
+│   │   └── oracle_spec.json        # task params + oracle kind
+│   └── tests/                      # separate lightweight verifier image
+│       ├── Dockerfile              # python:3.11-slim-bookworm with /tests/ baked in
+│       ├── test.sh                 # strict entrypoint (`set -euo pipefail`, no pre-written reward)
+│       └── grade.py                # validates collected score.json and grades IR /workspace/answer.txt
 ```
 
 ## Installation / Prerequisites
@@ -56,7 +72,7 @@ androidworld/
 - Generation: `uv` + Python 3.12 only.
 - Running Harbor `linux/amd64` containers: **Linux `x86_64` host with `/dev/kvm`** (Docker via `environment/docker-compose.yaml`). Note that Daytona Firecracker microVMs lack `/dev/kvm` and cap disk at 10 GB, and hosts without KVM cannot run the `x86_64` emulator at usable speed. Preflight: `scripts/check_emulator_host.sh [task-dir]`.
 - Resources per task: ~4 CPU, 8 GB RAM, 30 GB disk. First boot installs the benchmark apps (downloads APKs) and is slow.
-- `harbor lint` reports `shared-verifier` for every task. This is intentional: the verifier must query the live emulator in the agent's container, so a separate verifier environment is impossible.
+- Requires **Harbor `>= 0.30.0`** for `environment_mode = "separate"`, `[[verifier.collect]]` sidecar hooks, and sidecar artifact collection (`harbor lint` passes with `0` findings).
 
 ## Run Evaluation / Harness
 
@@ -96,7 +112,8 @@ uv run androidworld --split parity --output-dir ../../datasets/androidworld-pari
 cd ../..
 harbor run -p datasets/androidworld-parity --agent-import-path androidworld.agents:T3AAgent -m "<provider>/<pinned-dated-model-id>"
 
-# Original upstream side (symmetric 35-task --split parity runner)
+# Original upstream side (external symmetric 35-task --split parity runner script;
+# lives alongside the upstream android_world checkout, outside this adapter repo)
 ./original_parity_runner/run_parity.sh --split parity --model "anthropic/claude-sonnet-4-6"
 ```
 
@@ -106,19 +123,19 @@ harbor run -p datasets/androidworld-parity --agent-import-path androidworld.agen
 
 ## Notes & Caveats
 
-- **Verified live vs. containerized parity**: All **116/116** deterministic oracles have been verified live on Pixel 6 API-33 (`arm64-v8a` HVF), and **39/39** unit/parity tests plus `harbor lint --ignore shared-verifier` pass. Running full Harbor `linux/amd64` container parity still requires a Linux `x86_64` host with `/dev/kvm` (Daytona Firecracker microVMs lack `/dev/kvm` and cap disk at 10 GB).
-- **Container & AVD hardening**: `Dockerfile` sets `hw.keyboard = yes` in AVD `config.ini` (required for `monkey` during upstream `setup_apps`) and `ENV GRPC_VERBOSITY=ERROR GRPC_ENABLE_FORK_SUPPORT=0 GLOG_minloglevel=2` (prevents `grpcio` fork warnings from corrupting `adb_controller` `stdout`); `boot.sh` exports the same env vars and disables Play Protect adb verification (`package_verifier_enable 0`, `verifier_verify_adb_installs 0`).
+- **Verified live vs. containerized parity**: All **116/116** deterministic oracles have been verified live on Pixel 6 API-33 (`arm64-v8a` HVF), and offline unit/isolation tests plus `harbor lint` (Harbor `>= 0.30.0`, `0` findings) pass. Running full Harbor `linux/amd64` container parity still requires a Linux `x86_64` host with `/dev/kvm` (Daytona Firecracker microVMs lack `/dev/kvm` and cap disk at 10 GB).
+- **Container & AVD hardening**: `environment/emulator/Dockerfile` sets `hw.keyboard = yes` in AVD `config.ini` (required for `monkey` during upstream `setup_apps`) and `ENV GRPC_VERBOSITY=ERROR GRPC_ENABLE_FORK_SUPPORT=0 GLOG_minloglevel=2` (prevents `grpcio` fork warnings from corrupting `adb_controller` `stdout`); `boot.sh` exports the same env vars and disables Play Protect adb verification (`package_verifier_enable 0`, `verifier_verify_adb_installs 0`).
 - `RecipeDeleteMultipleRecipesWithConstraint`: upstream's seed-index-0 instance is degenerate (nothing to delete), so the exporter uses seed index 1.
 - Information-retrieval answers are comma-split by upstream's checker, so ground-truth strings that contain commas may not be satisfiable by anyone (including this oracle).
 - Date/time is frozen to Oct 2023 by upstream setup; tasks derived from "now" at export time (e.g. `MarkorCreateFolder` folder name) are frozen in `tasks.json`.
 - App APK installation happens on first boot via upstream `setup_apps` (network required); baking a snapshot into the image would speed this up.
-- Each generated task includes `environment/docker-compose.yaml` (passing `/dev/kvm` and a `/ready` `healthcheck`). If `/dev/kvm` is absent, `boot.sh` fails fast unless `ANDROIDWORLD_ALLOW_TCG=1` is set explicitly for slow multi-threaded software emulation debugging.
+- Each generated task includes `environment/docker-compose.yaml` (running an isolated `emulator` sidecar with `/dev/kvm` and a `/ready` `healthcheck`, plus a lightweight `main` agent container). If `/dev/kvm` is absent, `boot.sh` fails fast unless `ANDROIDWORLD_ALLOW_TCG=1` is set explicitly for slow multi-threaded software emulation debugging.
 
 ## Troubleshooting
 
 - **Missing `/dev/kvm` or emulator boot timeout (`-accel off`)**: Running the x86_64 API-33 emulator without KVM hardware acceleration is too slow and typically hits boot timeouts (`boot.sh` fails fast when `/dev/kvm` is absent unless `ANDROIDWORLD_ALLOW_TCG=1` is set). Verify host capability with `scripts/check_emulator_host.sh` before running trials; use a Linux `x86_64` host with `/dev/kvm` (Docker via `environment/docker-compose.yaml` or bare-metal/VM KVM) rather than Apple Silicon or Daytona sandboxes without `/dev/kvm`.
-- **First-boot APK installation failures**: `setup_apps` downloads benchmark APKs on first emulator boot, so outbound network access is required unless APKs/snapshots are pre-baked into the image. Inspect `/logs/aw/emulator.log` and `/logs/aw/daemon.log` inside the container if initialization fails.
-- **`harbor lint` reports `shared-verifier`**: Expected for all AndroidWorld tasks because the verifier must query the live in-container daemon (`/opt/aw/client.py score`) against the running emulator. Run `harbor lint --ignore shared-verifier datasets/androidworld/*`.
+- **First-boot APK installation failures**: `setup_apps` downloads benchmark APKs on first emulator boot, so outbound network access is required unless APKs/snapshots are pre-baked into the image. Inspect `/logs/aw/emulator.log` and `/logs/aw/daemon.log` inside the `emulator` sidecar container if initialization fails.
+- **Harbor version compatibility**: Generated tasks use Harbor `>= 0.30.0` `environment_mode = "separate"` with `[[verifier.collect]]` sidecar scoring and sidecar artifact collection. Ensure `harbor>=0.30.0` is installed when running `harbor lint` or `harbor run`.
 
 ## Citation
 

@@ -1,4 +1,8 @@
 version = "1.0"
+artifacts = [
+    "/workspace/answer.txt",
+    { source = "/var/run/aw/score.json", service = "emulator" },
+]
 
 [task]
 name = "google-research/androidworld__{task_id}"
@@ -31,10 +35,21 @@ tags = ["androidworld", "{family}", "oracle-{oracle_method}", "oracle-kind-{orac
 timeout_sec = 1800.0
 
 [verifier]
-timeout_sec = 1800.0
+timeout_sec = 300.0
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 1
+memory_mb = 512
+storage_mb = 2048
+
+[[verifier.collect]]
+service = "emulator"
+command = "python3 /opt/aw/client.py score --out /var/run/aw/score.json"
+timeout_sec = 300.0
 
 [environment]
-# Needs linux/amd64 + KVM (nested virtualization) for the Android emulator.
+# Needs linux/amd64 + KVM (nested virtualization) for the Android emulator sidecar.
 build_timeout_sec = 3600.0
 cpus = 4
 memory_mb = 8192

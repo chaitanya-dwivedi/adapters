@@ -23,7 +23,7 @@ if [ -z "$TASK_DIR" ] || ! command -v docker >/dev/null 2>&1; then
   echo "Pass a generated task dir (e.g. datasets/androidworld/system-wifi-turn-on) and have docker available to run the container boot test."
   exit 0
 fi
-docker build --platform linux/amd64 -t aw-preflight "$TASK_DIR/environment" || exit 1
+docker build --platform linux/amd64 -t aw-preflight "$TASK_DIR/environment/emulator" || exit 1
 DEV=""; [ -e /dev/kvm ] && DEV="--device /dev/kvm"
-docker run --rm --platform linux/amd64 $DEV --privileged aw-preflight bash -c '
+docker run --rm --platform linux/amd64 $DEV aw-preflight bash -c '
   /opt/aw/boot.sh; python3 /opt/aw/client.py wait && echo "BOOT OK" && adb devices -l || { echo "BOOT FAILED"; tail -50 /logs/aw/*.log; exit 1; }'

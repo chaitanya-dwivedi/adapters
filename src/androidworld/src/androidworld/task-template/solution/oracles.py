@@ -3,7 +3,7 @@
 AndroidWorld ships NO reference solutions. Every oracle here puts the device (or the answer
 file) into the state that the task's own, unmodified `is_successful` checks, using the same
 seed-fixed parameters the task was initialised with. Three methods are used (recorded per task
-in task.toml tags and in NOTES.md):
+in task.toml tags and in README.md):
 
   computed   question-answering tasks: answer derived from the task's ground-truth proto.
   injection  state written directly (adb file ops, settings, app SQLite DBs, GPX files, ...),
@@ -12,12 +12,13 @@ in task.toml tags and in NOTES.md):
              DevTools), for tasks whose checker reads the live UI or a web page.
 
 All device I/O goes through `Dev` so the logic can be unit-tested with a fake (see
-tests/test_oracles.py in the adapter). Handler names must match ORACLE_KINDS in adapter.py.
+tests/test_oracle_static.py in the adapter). Handler names must match ORACLE_KINDS in adapter.py.
 """
 import contextlib
 import datetime
 import json
 import os
+import random
 import re
 import shlex
 import shutil
@@ -232,6 +233,14 @@ def add_gpx_waypoint(gpx_text: str | None, lat: float, lon: float, name: str) ->
 def answer_from_ground_truth(env, task, spec):
     from android_world.task_evals.information_retrieval import proto_utils
 
+    if not getattr(task, "initialized", False) and not getattr(task, "_aw_proto_initialized", False):
+        params = dict(getattr(task, "params", {}) or {})
+        seed = params.get("seed")
+        if seed is not None:
+            random.seed(seed)
+        proto_utils.initialize_proto(task.task, params)
+        task._aw_proto_initialized = True
+
     answers = proto_utils.get_expected_answer(task.task)
     text = ", ".join(_fmt_answer(a) for a in answers)
     ANSWER_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -313,7 +322,16 @@ def markor_delete_all(env, task, spec):
 
 
 def markor_delete_newest(env, task, spec):
-    newest = task.initial_file_list_sorted[-1]  # ascending by change_time
+    files = getattr(task, "initial_file_list_sorted", None)
+    if not files:
+        from android_world.env import device_constants
+        from android_world.utils import file_utils
+
+        file_list = file_utils.get_file_list_with_metadata(
+            device_constants.MARKOR_DATA, env.controller
+        )
+        files = sorted(file_list, key=lambda f: f.change_time)
+    newest = files[-1]  # ascending by change_time
     _dev(env).sh("rm", "-f", shlex.quote(f"{MARKOR}/{newest.file_name}"))
 
 
@@ -380,13 +398,24 @@ def _delete_ids(env, task, ids):
         )
 
 
+def _resolve_rows_to_delete(env, task):
+    rows = getattr(task, "rows_to_delete", None)
+    if rows:
+        return rows
+    from android_world.task_evals.common_validators import sqlite_validators as sv
+
+    before = task.list_rows(env)
+    n_rows = len(task.params[sv.ROW_OBJECTS])
+    return before[len(before) - n_rows :]
+
+
 def sql_delete(env, task, spec):
-    _delete_ids(env, task, _ids(task, task.rows_to_delete))
+    _delete_ids(env, task, _ids(task, _resolve_rows_to_delete(env, task)))
 
 
 def sql_delete_duplicate(env, task, spec):
     # checker accepts removal of exactly one of the two identical rows
-    _delete_ids(env, task, _ids(task, task.rows_to_delete[:1]))
+    _delete_ids(env, task, _ids(task, _resolve_rows_to_delete(env, task)[:1]))
 
 
 # --------------------------------------------------------------------------- SMS / contacts
@@ -505,19 +534,32 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def _emulator_host() -> str:
+    return os.environ.get("AW_EMULATOR_HOST", "").strip()
+
+
 def _cdp_session(port=9222, timeout=60):
     import urllib.request
 
     import websocket  # websocket-client
 
     subprocess.run(["adb", "forward", f"tcp:{port}", "localabstract:chrome_devtools_remote"], check=True)
+    emu_host = _emulator_host()
+    cdp_host = emu_host if emu_host and emu_host not in ("127.0.0.1", "localhost") else "127.0.0.1"
     attempts = max(1, int(timeout // 2))
     for _ in range(attempts):
         try:
-            tabs = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=5))
-            pages = [t for t in tabs if t.get("type") == "page" and "10.0.2.2" in t.get("url", "")]
+            tabs = json.load(urllib.request.urlopen(f"http://{cdp_host}:{port}/json", timeout=5))
+            pages = [t for t in tabs if t.get("type") == "page" and "task.html" in t.get("url", "")]
             if pages:
-                return websocket.create_connection(pages[0]["webSocketDebuggerUrl"], timeout=30)
+                ws_url = pages[0]["webSocketDebuggerUrl"]
+                if cdp_host != "127.0.0.1":
+                    ws_url = re.sub(
+                        r"^ws://(?:127\.0\.0\.1|localhost):",
+                        f"ws://{cdp_host}:",
+                        ws_url,
+                    )
+                return websocket.create_connection(ws_url, timeout=30)
         except Exception:  # noqa: BLE001
             pass
         time.sleep(2)
@@ -536,10 +578,13 @@ def _cdp_eval(ws, expr):
 
 
 def _open_task_html_in_chrome(d: Dev):
-    """Serve the task's own task.html (read from the device) on the container loopback and
-    open it in Chrome via 10.0.2.2. Bypasses the Files-app step of the original goal."""
+    """Serve the task's own task.html (read from the device) and open it in Chrome.
+    Uses `main`'s Compose bridge IP when talking to a remote `emulator` sidecar, or
+    `10.0.2.2` when running locally alongside the emulator.
+    """
     import functools
     import http.server
+    import socket
     import threading
 
     web = Path(tempfile.mkdtemp())
@@ -548,7 +593,12 @@ def _open_task_html_in_chrome(d: Dev):
     srv = http.server.ThreadingHTTPServer(("0.0.0.0", 0), handler)
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    d.sh("am", "start", "-a", "android.intent.action.VIEW", "-d", f"http://10.0.2.2:{port}/task.html",
+    emu_host = _emulator_host()
+    if emu_host and emu_host not in ("127.0.0.1", "localhost"):
+        serve_host = socket.gethostbyname(socket.gethostname())
+    else:
+        serve_host = "10.0.2.2"
+    d.sh("am", "start", "-a", "android.intent.action.VIEW", "-d", f"http://{serve_host}:{port}/task.html",
          "-n", "com.android.chrome/com.google.android.apps.chrome.Main")
     for _ in range(6):  # dismiss Chrome first-run screens if they appear
         time.sleep(3)

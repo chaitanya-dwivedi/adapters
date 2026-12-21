@@ -1,6 +1,6 @@
 #!/bin/bash
-# Oracle: UI-free reference solution (state injection / computed answer) executed by the
-# in-container AndroidWorld daemon. See environment/aw/oracles.py and the adapter README.
-set -e
-/opt/aw/boot.sh || true
-python3 /opt/aw/client.py oracle
+# Oracle: UI-free reference solution (state injection / computed answer) uploaded
+# ONLY when `-a oracle` runs. See solution/oracles.py and the adapter README.
+set -euo pipefail
+/opt/aw/wait_for_emulator.sh
+exec python3 /solution/run_oracle.py

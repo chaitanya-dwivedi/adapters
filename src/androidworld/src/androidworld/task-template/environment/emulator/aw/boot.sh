@@ -1,7 +1,9 @@
 #!/bin/bash
-# Idempotent: boots the headless emulator + AndroidWorld daemon (which initializes the task).
-# Safe to call repeatedly (entrypoint, solve.sh, test.sh and the agent may all call it).
-mkdir -p /logs/aw
+# Idempotent: boots the headless emulator + isolated AndroidWorld daemon inside the
+# `emulator` sidecar. Exposes only ADB server (0.0.0.0:5037) and emulator gRPC
+# (0.0.0.0:18554 -> 127.0.0.1:8554) on the Compose network; daemon.py remains bound
+# strictly to 127.0.0.1:5000.
+mkdir -p /logs/aw /var/run/aw
 if pgrep -f "[a]w/daemon.py" >/dev/null 2>&1; then exit 0; fi
 exec 9>/tmp/aw_boot.lock; flock -n 9 || exit 0
 (
@@ -27,14 +29,21 @@ exec 9>/tmp/aw_boot.lock; flock -n 9 || exit 0
   log "starting boot (emulator=$EMULATOR_NAME accel='$ACCEL')"
 
   adb kill-server >/dev/null 2>&1 || true
-  adb start-server >> /logs/aw/boot.log 2>&1
+  if ! pgrep -f "[a]db -a -P 5037 nodaemon server" >/dev/null 2>&1; then
+    nohup sh -c 'while true; do adb -a -P 5037 nodaemon server >> /logs/aw/adb_server.log 2>&1; sleep 1; done' </dev/null >/dev/null 2>&1 &
+    echo $! > /tmp/aw_adb_server.pid
+  fi
+  for i in $(seq 1 15); do
+    if adb devices >/dev/null 2>&1; then break; fi
+    sleep 1
+  done
   # Clean up any orphan emulator holding console/gRPC ports before launching a fresh one.
   adb devices | awk '/^emulator-/{print $1}' | while read -r serial; do
     adb -s "$serial" emu kill >/dev/null 2>&1 || true
   done
 
   nohup emulator @"${EMULATOR_NAME}" -no-window -no-snapshot -no-boot-anim -noaudio -no-metrics \
-      -memory 4096 $ACCEL -gpu swiftshader_indirect -grpc 8554 > /logs/aw/emulator.log 2>&1 &
+      -memory 4096 $ACCEL -gpu swiftshader_indirect -grpc 8554 </dev/null > /logs/aw/emulator.log 2>&1 &
 
   booted=0
   for i in $(seq 1 150); do
@@ -62,7 +71,11 @@ exec 9>/tmp/aw_boot.lock; flock -n 9 || exit 0
   adb shell "settings put global package_verifier_enable 0; settings put global verifier_verify_adb_installs 0" >> /logs/aw/boot.log 2>&1 || true
   adb shell "settings put global hidden_api_policy_pre_p_apps 1; settings put global hidden_api_policy_p_apps 1; settings put global hidden_api_policy 1" >> /logs/aw/boot.log 2>&1 || true
 
+  if ! pgrep -f "[s]ocat TCP-LISTEN:18554" >/dev/null 2>&1; then
+    nohup socat TCP-LISTEN:18554,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:8554 </dev/null >> /logs/aw/grpc_proxy.log 2>&1 &
+  fi
+
   export GRPC_VERBOSITY=ERROR GRPC_ENABLE_FORK_SUPPORT=0 GLOG_minloglevel=2
-  nohup python3 /opt/aw/daemon.py > /logs/aw/daemon.log 2>&1 &
+  nohup python3 /opt/aw/daemon.py </dev/null > /logs/aw/daemon.log 2>&1 &
   log "launched /opt/aw/daemon.py"
 ) 9>&-

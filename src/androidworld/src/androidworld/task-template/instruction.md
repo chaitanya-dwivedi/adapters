@@ -1,10 +1,10 @@
-You are operating an Android phone (a Pixel 6 emulator, Android 13) that is running inside this container. Complete the following task on the phone:
+You are operating an Android phone (a Pixel 6 emulator, Android 13) that is running in an isolated companion service connected via `adb`. Complete the following task on the phone:
 
 {goal}
 
 ## How to interact with the phone
 
-- The emulator is started automatically and the task state is prepared for you. If `adb devices` shows no device, run `/opt/aw/boot.sh` and then `python3 /opt/aw/client.py wait` (this can take a few minutes).
+- The emulator (`emulator-5554`) is started automatically and pre-initialized for the task. If `adb devices` shows no device, wait a moment or run `/opt/aw/wait_for_emulator.sh`.
 - Use `adb` (device `emulator-5554`) to observe and control the phone, for example:
   - screenshot: `adb exec-out screencap -p > /tmp/screen.png`
   - UI hierarchy: `adb shell uiautomator dump /sdcard/ui.xml && adb shell cat /sdcard/ui.xml`
