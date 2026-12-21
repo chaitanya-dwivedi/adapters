@@ -499,7 +499,8 @@ def test_all_generated_tasks_if_present():
         return
     for f in ds_root.glob("blb-core-*/tests/rubric.md"):
         pos, neg = judge.parse_rubric(f.read_text())
-        assert pos and len(neg) == 2
+        expected_neg = 3 if f.parents[1].name == "blb-core-019" else 2
+        assert pos and len(neg) == expected_neg, f.parents[1].name
     for f in ds_root.glob("blb-spa-*/tests/ground_truth.json"):
         gt = json.loads(f.read_text())
         score, results = judge.score_spa(gt, gt)
@@ -721,6 +722,7 @@ def test_test_sh_preserves_judge_failure_without_writing_reward(tmp_path):
 
     for name, script in [("core template test.sh", core_test_sh), ("generated spa test.sh", spa_test_sh)]:
         assert "exec python3 /tests/judge.py" in script, name
+        assert "rm -f /logs/verifier/reward.txt" in script, name
         assert "/logs/verifier/reward.txt" in script, name
         assert "echo 0 > /logs/verifier/reward.txt" not in script, name
         assert "status=$?" not in script, name
@@ -729,6 +731,9 @@ def test_test_sh_preserves_judge_failure_without_writing_reward(tmp_path):
         (sandbox / "tests").mkdir(parents=True)
         (sandbox / "app").mkdir(parents=True)
         (sandbox / "logs" / "artifacts" / "app").mkdir(parents=True)
+        (sandbox / "logs" / "verifier").mkdir(parents=True)
+        stale_reward = sandbox / "logs" / "verifier" / "reward.txt"
+        stale_reward.write_text("1.0\n", encoding="utf-8")
         (sandbox / "tests" / "judge.py").write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
         (sandbox / "tests" / "rubric.md").write_text(RUBRIC, encoding="utf-8")
         (sandbox / "tests" / "ground_truth.json").write_text("{}", encoding="utf-8")
@@ -745,4 +750,125 @@ def test_test_sh_preserves_judge_failure_without_writing_reward(tmp_path):
         run_script.write_text(rewritten, encoding="utf-8")
         proc = subprocess.run(["bash", str(run_script)], capture_output=True, text=True)
         assert proc.returncode == 1, name
-        assert not (sandbox / "logs" / "verifier" / "reward.txt").exists(), name
+        assert not stale_reward.exists(), name
+
+
+def test_core_rubric_word_min_negative_and_unparsed_error(tmp_path, monkeypatch, capsys):
+    rubric_with_word_min = (
+        RUBRIC.rstrip()
+        + "\n3. -1 point for ever 100 words under the 800-word minimum\n"
+    )
+    pos, neg = judge.parse_rubric(rubric_with_word_min)
+    assert len(neg) == 3
+    assert neg[2]["id"] == "n3"
+    assert neg[2]["penalty"] == 1.0
+    assert "100 words under the 800-word minimum" in neg[2]["text"]
+
+    # Unparsed non-empty line under Negative Points must raise ValueError (never silently drop)
+    bad_rubric = RUBRIC.rstrip() + "\n3. Lose one point if late\n"
+    with pytest.raises(ValueError, match="Unparsed negative rubric criterion"):
+        judge.parse_rubric(bad_rubric)
+
+    # Deterministic word-minimum penalty counts
+    for n_words, expected_count in [(550, 2), (750, 0), (800, 0), (1217, 0)]:
+        text = " ".join(["word"] * n_words)
+        assert judge._word_min_penalty_count(neg[2], text) == expected_count
+
+    # judge.main() excludes n3 from LLM prompt, validates LLM verdict against n1/n2 without mutating caller dict,
+    # emits n3 in stdout JSON, and applies n3 penalty to reward.txt
+    rubric_p = tmp_path / "rubric.md"
+    answer_p = tmp_path / "answer.md"
+    out_p = tmp_path / "reward.txt"
+    rubric_p.write_text(rubric_with_word_min, encoding="utf-8")
+    answer_p.write_text(" ".join(["word"] * 550), encoding="utf-8")  # 250 words under 800 -> n3 = 2
+
+    captured_prompts = []
+    mock_verdict = {
+        "criteria": {"p1": True, "p2": True, "p3": True},  # 4 / 4 points
+        "negatives": {"n1": 0, "n2": 0},
+    }
+
+    def fake_judge(prompt):
+        captured_prompts.append(prompt)
+        return mock_verdict
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["judge.py", "--mode", "core", "--rubric", str(rubric_p), "--answer", str(answer_p), "--out", str(out_p)],
+    )
+    rc = judge.main(judge=fake_judge)
+    assert rc == 0
+    assert len(captured_prompts) == 1
+    assert "n1:" in captured_prompts[0] and "n2:" in captured_prompts[0]
+    assert "n3:" not in captured_prompts[0]
+    # Caller's mock dict must not be mutated
+    assert set(mock_verdict["negatives"].keys()) == {"n1", "n2"}
+
+    stdout_payload = json.loads(capsys.readouterr().out)
+    assert stdout_payload["verdict"]["negatives"] == {"n1": 0, "n2": 0, "n3": 2}
+    # (4 - 2*1.0) / 4 = 0.5
+    assert stdout_payload["score"] == pytest.approx(0.5)
+    assert float(out_p.read_text(encoding="utf-8").strip()) == pytest.approx(0.5)
+
+
+def test_retry_deadline_terminates_early_for_spa_and_core(tmp_path, monkeypatch):
+    monkeypatch.setenv("JUDGE_TOTAL_TIMEOUT_SEC", "10")
+    clock = {"now": 100.0}
+
+    def fake_monotonic():
+        return clock["now"]
+
+    def fake_sleep(s):
+        clock["now"] += s
+
+    monkeypatch.setattr(judge.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(judge.time, "sleep", fake_sleep)
+
+    # SPA mode stops well before 16 attempts when deadline expires
+    gt = _sample_spa_gt()
+    pred = json.loads(json.dumps(gt))
+    pred["transfer_taxes"] = "Split 50/50."
+    spa_calls = 0
+
+    def slow_failing_spa(_prompt):
+        nonlocal spa_calls
+        spa_calls += 1
+        clock["now"] += 4.0
+        raise RuntimeError("transient gateway timeout")
+
+    with pytest.raises(RuntimeError, match="judge unavailable"):
+        judge.score_spa(gt, pred, judge=slow_failing_spa)
+    assert 1 <= spa_calls < 16
+
+    # Core mode stops well before 16 attempts when deadline expires
+    clock["now"] = 200.0
+    rubric_p = tmp_path / "rubric.md"
+    answer_p = tmp_path / "answer.md"
+    out_p = tmp_path / "reward.txt"
+    rubric_p.write_text(RUBRIC, encoding="utf-8")
+    answer_p.write_text("Background. X and Y.", encoding="utf-8")
+    core_calls = 0
+
+    def slow_failing_core(_prompt):
+        nonlocal core_calls
+        core_calls += 1
+        clock["now"] += 4.0
+        raise RuntimeError("transient gateway timeout")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["judge.py", "--mode", "core", "--rubric", str(rubric_p), "--answer", str(answer_p), "--out", str(out_p)],
+    )
+    rc = judge.main(judge=slow_failing_core)
+    assert rc == 1
+    assert 1 <= core_calls < 16
+    assert not out_p.exists()
+
+
+def test_matches_filter_missing_spa_index_no_typeerror(tmp_path):
+    adapter = blb_adapter.BigLawBenchAdapter(tmp_path)
+    assert adapter._matches_filter({"_kind": "spa", "_id": "blb-spa-001"}, {"blb-spa-002"}) is False
+    assert adapter._matches_filter({"_kind": "spa", "_id": "blb-spa-001", "_index": 1}, {"spa-001"}) is True
+    assert adapter._matches_filter({"_kind": "spa", "_id": "blb-spa-001", "_index": 1}, {"spa-1"}) is True

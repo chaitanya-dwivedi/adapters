@@ -280,7 +280,7 @@ class BigLawBenchAdapter:
         if rec.get("_kind") == "core":
             return str(int(rec["Number"])) in wanted
         idx = rec.get("_index")
-        return idx is not None and f"spa-{idx}" in wanted or f"spa-{idx:03d}" in wanted
+        return idx is not None and (f"spa-{idx}" in wanted or f"spa-{idx:03d}" in wanted)
 
     def run(self) -> None:
         records: list[dict] = []
@@ -452,6 +452,7 @@ class BigLawBenchAdapter:
         (dest / "tests" / "test.sh").write_text(
             "#!/bin/bash\n"
             "mkdir -p /logs/verifier\n"
+            "rm -f /logs/verifier/reward.txt\n"
             "ANSWER=\"/app/answer.json\"\n"
             "if [ ! -f \"$ANSWER\" ] && [ -f \"/logs/artifacts/app/answer.json\" ]; then\n"
             "  ANSWER=\"/logs/artifacts/app/answer.json\"\n"

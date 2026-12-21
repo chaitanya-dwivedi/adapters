@@ -9,7 +9,7 @@
         "harness": "None",
         "supported_agents": ["None"],
         "adaptable": true,
-        "notes": "Public samples only: 6 BLB-Core tasks + 10 BLB-Workflows/SPA tasks (full sets private; BLB-Retrieval excluded)."
+        "notes": "Public samples only: 6 BLB-Core tasks + 10 BLB-Workflows/SPA tasks (full sets private; BLB-Retrieval excluded). Upstream publishes no evaluation harness or agent runner ('None'), so Scenario 2 parity ran via our fork's parity_runner.py driving codex@0.159.1."
       }
     ],
     "harbor_adapter": [
