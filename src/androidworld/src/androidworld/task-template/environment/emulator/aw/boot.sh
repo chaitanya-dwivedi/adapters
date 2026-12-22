@@ -92,5 +92,4 @@ fi
 export GRPC_VERBOSITY=ERROR GRPC_ENABLE_FORK_SUPPORT=0 GLOG_minloglevel=2
 log "launching /opt/aw/daemon.py as PID 1"
 exec 9>&-
-exec >>/logs/aw/daemon.log 2>&1
 exec python3 /opt/aw/daemon.py

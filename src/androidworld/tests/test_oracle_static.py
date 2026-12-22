@@ -251,6 +251,7 @@ def test_boot_sh_syntax_and_hardening_guards() -> None:
     assert "GRPC_VERBOSITY=ERROR" in text
     assert "exec 9>&-" in text
     assert "exec python3 /opt/aw/daemon.py" in text
+    assert "exec >>/logs/aw/daemon.log" not in text
     assert "nohup python3 /opt/aw/daemon.py" not in text
 
 
@@ -426,6 +427,9 @@ def test_dockerfile_defines_android_home_and_sdk_root() -> None:
     assert "Pillow==" in main_text
     assert "websocket-client==" in main_text
     assert "socat" in main_text
+    assert "libgl1" in main_text
+    assert "libglib2.0-0" in main_text
+    assert 'python3 -c "import cv2; from android_world import registry; from android_world.agents import t3a"' in main_text
     assert "task_meta.json" in main_text
     assert "task_spec.json" not in main_text
     assert "oracles.py" not in main_text
@@ -446,9 +450,15 @@ def test_dockerfile_defines_android_home_and_sdk_root() -> None:
     assert 'ENTRYPOINT ["/opt/aw/entrypoint.sh"]' in emu_text
     assert 'CMD ["sleep", "infinity"]' not in emu_text
     assert "socat" in emu_text
+    assert "libgl1" in emu_text
+    assert "libglib2.0-0" in emu_text
+    assert "libdbus-glib-1-2" in emu_text
+    assert 'python3 -c "import cv2; from android_world import registry; from android_world.agents import t3a"' in emu_text
     assert "Pillow==" in emu_text
     assert "websocket-client==" in emu_text
     assert "hw.keyboard = yes" in emu_text
+    assert "s/^hw\\.keyboard = no$/hw.keyboard = yes/" not in emu_text
+    assert "/^hw\\.keyboard[[:space:]]*=/d" in emu_text
     assert "GRPC_VERBOSITY=ERROR" in emu_text
     assert "GRPC_ENABLE_FORK_SUPPORT=0" in emu_text
     assert "oracles.py" not in emu_text

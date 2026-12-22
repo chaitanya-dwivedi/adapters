@@ -212,17 +212,33 @@ def test_task_toml_and_docker_compose_schema_v030(tmp_path: Path) -> None:
     assert "18554" not in boot_txt
     assert "-grpc 8554" in boot_txt
     assert "exec python3 /opt/aw/daemon.py" in boot_txt
+    assert "exec >>/logs/aw/daemon.log" not in boot_txt
     ep_txt = (task_dir / "environment" / "emulator" / "aw" / "entrypoint.sh").read_text(encoding="utf-8")
     assert "exec /opt/aw/boot.sh" in ep_txt
     assert "nohup" not in ep_txt
 
-    # 4) Verify emulator/Dockerfile RUN python3 -c '...' snippet parses cleanly & has no sleep infinity CMD
+    # 4) Verify Dockerfiles install OpenCV/GL/dbus runtime libs, smoke-check imports,
+    #    bulletproof hw.keyboard, and parse all python3 -c snippets cleanly.
     import ast
     import re
 
+    main_df_raw = (task_dir / "environment" / "Dockerfile").read_text(encoding="utf-8")
     emu_df_raw = (task_dir / "environment" / "emulator" / "Dockerfile").read_text(encoding="utf-8")
+    smoke_cmd = 'python3 -c "import cv2; from android_world import registry; from android_world.agents import t3a"'
+    for df_raw in (main_df_raw, emu_df_raw):
+        assert "libgl1" in df_raw
+        assert "libglib2.0-0" in df_raw
+        assert smoke_cmd in df_raw
+        df_collapsed = re.sub(r"\\\n", "", df_raw)
+        for q_pat in (r"python3 -c '([^']+)'", r'python3 -c "([^"]+)"'):
+            for snip in re.findall(q_pat, df_collapsed):
+                ast.parse(snip)
+    assert "libdbus-glib-1-2" in emu_df_raw
     assert 'ENTRYPOINT ["/opt/aw/entrypoint.sh"]' in emu_df_raw
     assert 'CMD ["sleep", "infinity"]' not in emu_df_raw
+    assert "s/^hw\\.keyboard = no$/hw.keyboard = yes/" not in emu_df_raw
+    assert "/^hw\\.keyboard[[:space:]]*=/d" in emu_df_raw
+    assert "echo 'hw.keyboard = yes' >> /root/.android/avd/AndroidWorldAvd.avd/config.ini" in emu_df_raw
     emu_df_collapsed = re.sub(r"\\\n", "", emu_df_raw)
     m = re.search(r"RUN python3 -c '([^']+)'", emu_df_collapsed)
     assert m is not None, "Expected RUN python3 -c '...' prefetch command in emulator/Dockerfile"
@@ -682,20 +698,38 @@ def test_daemon_init_resets_home_and_hides_ui_and_scores_both_modes(
 def test_daemon_init_exit_on_error_calls_os_exit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     daemon_mod = _load_module("aw_daemon_exit_on_err", AW_DIR / "daemon.py")
+    log_path = tmp_path / "logs" / "daemon.log"
     monkeypatch.setattr(daemon_mod, "TASK_SPEC_PATH", tmp_path / "missing_spec.json")
+    monkeypatch.setattr(daemon_mod, "DAEMON_LOG_PATH", log_path)
     exit_codes: list[int] = []
     monkeypatch.setattr(daemon_mod.os, "_exit", lambda code: exit_codes.append(code))
 
-    # Default exit_on_error=False records STATE["error"] without exiting
+    # Default exit_on_error=False records STATE["error"] and logs to BOTH stderr and DAEMON_LOG_PATH
     daemon_mod._init()
     assert daemon_mod.STATE["error"] is not None
     assert exit_codes == []
+    captured = capsys.readouterr()
+    assert "Traceback (most recent call last):" in captured.err
+    assert daemon_mod.STATE["error"].strip() in captured.err
+    assert log_path.is_file()
+    assert daemon_mod.STATE["error"].strip() in log_path.read_text(encoding="utf-8")
 
-    # exit_on_error=True calls os._exit(1) so PID 1 fails fast
+    # exit_on_error=True writes error to both stderr & DAEMON_LOG_PATH, then calls os._exit(1)
+    log_path.unlink()
     daemon_mod._init(exit_on_error=True)
     assert exit_codes == [1]
+    captured2 = capsys.readouterr()
+    assert daemon_mod.STATE["error"].strip() in captured2.err
+    assert daemon_mod.STATE["error"].strip() in log_path.read_text(encoding="utf-8")
+
+    # _log(err=False) writes to both stdout and DAEMON_LOG_PATH
+    daemon_mod._log("[aw-daemon] ready")
+    captured3 = capsys.readouterr()
+    assert "[aw-daemon] ready" in captured3.out
+    assert "[aw-daemon] ready" in log_path.read_text(encoding="utf-8")
 
 
 def test_tasks_json_post_init_ir_goals() -> None:

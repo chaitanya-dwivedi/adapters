@@ -39,11 +39,23 @@ TASK_SPEC_PATH = Path("/opt/aw/task_spec.json")
 APPS_MARKER = Path("/opt/aw/.apps_ready")
 CACHED_A11Y_APK = Path("/tmp/android_world/app_data/2024.05.13-accessibility_forwarder.apk")
 SCORE_TOKEN_PATH = Path(os.environ.get("AW_SCORE_TOKEN_PATH", "/var/run/aw/score.token"))
+DAEMON_LOG_PATH = Path(os.environ.get("AW_DAEMON_LOG_PATH", "/logs/aw/daemon.log"))
 SCORE_TOKEN = ""
 SPEC = None
 STATE = {"ready": False, "error": None, "env": None, "task": None}
 LOCK = threading.Lock()
 DATE_FORMAT = "%B %d %Y"
+
+
+def _log(msg: str, *, err: bool = False) -> None:
+    """Write message to container stdout/stderr (`docker logs`) and append to DAEMON_LOG_PATH."""
+    print(msg, file=sys.stderr if err else sys.stdout, flush=True)
+    try:
+        DAEMON_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with DAEMON_LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(msg + "\n")
+    except OSError:
+        pass
 
 
 def _init_score_token() -> str:
@@ -134,10 +146,10 @@ def _init(exit_on_error: bool = False):
         assert task.goal == spec["goal"], "goal mismatch vs. exported spec"
         _reset_home_and_ui(env, go_home=bool(getattr(task, "start_on_home_screen", True)))
         STATE.update(env=env, task=task, ready=True)
-        print("[aw-daemon] ready", flush=True)
+        _log("[aw-daemon] ready")
     except Exception:  # noqa: BLE001
         STATE["error"] = traceback.format_exc()
-        print(STATE["error"], file=sys.stderr, flush=True)
+        _log(STATE["error"], err=True)
         if exit_on_error:
             os._exit(1)
 
