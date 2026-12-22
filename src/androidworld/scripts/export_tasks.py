@@ -19,6 +19,10 @@ def main():
     a = ap.parse_args()
     sys.path.insert(0, a.aw_path)
     from android_world import registry
+    from android_world.task_evals.information_retrieval import (
+        information_retrieval as ir_mod,
+        proto_utils,
+    )
 
     reg = registry.TaskRegistry().get_registry("android_world")
     out = []
@@ -38,6 +42,16 @@ def main():
         t = cls(params)
         t2 = cls(pickle.loads(blob))
         assert t.goal == t2.goal, name
+        goal = t.goal
+        if cls.__module__ == "abc":
+            # InformationRetrieval.initialize_task() seeds random(seed), initializes proto,
+            # and may reword date parameters in-place; export the exact deterministic
+            # post-init goal while keeping params_pickle_b64 holding raw pre-init params.
+            t_post = cls(pickle.loads(blob))
+            random.seed(seed)
+            proto_utils.initialize_proto(t_post.task, t_post.params)
+            ir_mod._maybe_replace_date(t_post.params)  # noqa: SLF001
+            goal = t_post.goal
         out.append(
             {
                 "name": name,
@@ -47,7 +61,7 @@ def main():
                 "seed_index": idx,
                 "params_pickle_b64": base64.b64encode(blob).decode(),
                 "params_repr": repr(params),
-                "goal": t.goal,
+                "goal": goal,
                 "complexity": float(getattr(cls, "complexity", 1) or 1),
                 "app_names": list(getattr(cls, "app_names", ())),
                 "tags": list(getattr(cls, "tags", ())),

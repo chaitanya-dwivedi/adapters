@@ -4,9 +4,6 @@ services:
       context: ./emulator
     devices:
       - /dev/kvm
-    environment:
-      ANDROIDWORLD_ALLOW_TCG: "${ANDROIDWORLD_ALLOW_TCG:-0}"
-    command: ["sh", "-c", "sleep infinity"]
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:5000/ready >/dev/null"]
       interval: 10s
@@ -24,6 +21,5 @@ services:
     environment:
       AW_EMULATOR_HOST: emulator
       AW_EMULATOR_ADB_PORT: "5037"
-      AW_EMULATOR_GRPC_PORT: "18554"
       AW_EMULATOR_BRIDGE_PORT: "5002"
       AW_EMULATOR_CDP_PORT: "19222"

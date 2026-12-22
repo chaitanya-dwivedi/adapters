@@ -193,105 +193,59 @@ class T3AAgent(BaseAgent):
             },
         )
 
-        for step_idx in range(max_steps):
-            step_num = step_idx + 1
-            state_resp = await self._bridge_call(
-                environment,
-                "/state",
-                {
-                    "transition_pause": self.options.transition_pause,
-                    "save_screenshot_path": f"{CONTAINER_IMAGES_DIR}/step_{step_num:03d}_before.png",
-                },
-                timeout_sec=120,
-            )
-            before_element_list = str(state_resp.get("ui_elements_description") or "")
-            num_ui_elements = int(state_resp.get("num_ui_elements") or 0)
-
-            history_lines = [
-                f"Step {i + 1}: {item['summary']}"
-                for i, item in enumerate(self.history)
-            ]
-            action_prompt = action_selection_prompt(
-                goal,
-                history_lines,
-                before_element_list,
-                self.additional_guidelines,
-            )
-            pred = await asyncio.to_thread(llm.predict_with_usage, action_prompt)
-            action_output = pred.text
-            is_safe = pred.is_safe
-            raw_response = pred.raw_response
-
-            if is_safe is False:
-                action_output = (
-                    f"Reason: {TRIGGER_SAFETY_CLASSIFIER}\n"
-                    'Action: {"action_type": "status", "goal_status": "infeasible"}'
+        try:
+            for step_idx in range(max_steps):
+                step_num = step_idx + 1
+                state_resp = await self._bridge_call(
+                    environment,
+                    "/state",
+                    {
+                        "transition_pause": self.options.transition_pause,
+                        "save_screenshot_path": f"{CONTAINER_IMAGES_DIR}/step_{step_num:03d}_before.png",
+                    },
+                    timeout_sec=120,
                 )
+                before_element_list = str(state_resp.get("ui_elements_description") or "")
+                num_ui_elements = int(state_resp.get("num_ui_elements") or 0)
 
-            if not raw_response:
-                recorder.write(context)
-                raise RuntimeError("Error calling LLM in action selection phase.")
-
-            step_data: dict[str, Any] = {
-                "action_prompt": action_prompt,
-                "action_output": action_output,
-                "action_raw_response": raw_response,
-                "summary_prompt": None,
-                "summary": None,
-                "summary_raw_response": None,
-            }
-
-            reason, action = parse_reason_action_output(action_output)
-            if (not reason) or (not action):
-                step_data["summary"] = (
-                    "Output for action selection is not in the correct format, "
-                    "so no action is performed."
+                history_lines = [
+                    f"Step {i + 1}: {item['summary']}"
+                    for i, item in enumerate(self.history)
+                ]
+                action_prompt = action_selection_prompt(
+                    goal,
+                    history_lines,
+                    before_element_list,
+                    self.additional_guidelines,
                 )
-                self.history.append(step_data)
-                recorder.record_turn(
-                    response=action_output,
-                    action_obs=None,
-                    prompt_tokens=pred.prompt_tokens,
-                    completion_tokens=pred.completion_tokens,
-                    cost_usd=pred.cost_usd,
-                    llm_call_count=1,
-                    summary=step_data["summary"],
-                )
-                recorder.populate_context(context)
-                continue
+                pred = await asyncio.to_thread(llm.predict_with_usage, action_prompt)
+                action_output = pred.text
+                is_safe = pred.is_safe
+                raw_response = pred.raw_response
 
-            try:
-                extracted = extract_json(action)
-                if extracted is None:
-                    raise ValueError("No JSON object found in action output")
-                converted_action = JSONAction(**extracted)
-            except Exception as exc:  # noqa: BLE001
-                step_data["summary"] = (
-                    "Can not parse the output to a valid action. Please make sure "
-                    "to pick the action from the list with the correct json format!"
-                )
-                self.history.append(step_data)
-                recorder.record_turn(
-                    response=action_output,
-                    action_obs=None,
-                    prompt_tokens=pred.prompt_tokens,
-                    completion_tokens=pred.completion_tokens,
-                    cost_usd=pred.cost_usd,
-                    llm_call_count=1,
-                    summary=f"{step_data['summary']} ({exc})",
-                )
-                recorder.populate_context(context)
-                continue
+                if is_safe is False:
+                    action_output = (
+                        f"Reason: {TRIGGER_SAFETY_CLASSIFIER}\n"
+                        'Action: {"action_type": "status", "goal_status": "infeasible"}'
+                    )
 
-            # Preserve exact upstream t3a.py index check.
-            if converted_action.action_type in ["click", "long-press", "input-text"]:
-                if (
-                    converted_action.index is not None
-                    and converted_action.index >= num_ui_elements
-                ):
+                if not raw_response:
+                    raise RuntimeError("Error calling LLM in action selection phase.")
+
+                step_data: dict[str, Any] = {
+                    "action_prompt": action_prompt,
+                    "action_output": action_output,
+                    "action_raw_response": raw_response,
+                    "summary_prompt": None,
+                    "summary": None,
+                    "summary_raw_response": None,
+                }
+
+                reason, action = parse_reason_action_output(action_output)
+                if (not reason) or (not action):
                     step_data["summary"] = (
-                        "The parameter index is out of range. Remember the index "
-                        "must be in the UI element list!"
+                        "Output for action selection is not in the correct format, "
+                        "so no action is performed."
                     )
                     self.history.append(step_data)
                     recorder.record_turn(
@@ -306,99 +260,144 @@ class T3AAgent(BaseAgent):
                     recorder.populate_context(context)
                     continue
 
-            action_dict = converted_action.as_dict(skip_none=True)
-            if converted_action.action_type == "status":
-                step_data["summary"] = "Agent thinks the request has been completed."
-                self.history.append(step_data)
-                recorder.record_turn(
-                    response=action_output,
-                    action_obs=T3AActionObservation(
-                        action=action_dict,
-                        info={"goal_status": converted_action.goal_status},
-                    ),
-                    prompt_tokens=pred.prompt_tokens,
-                    completion_tokens=pred.completion_tokens,
-                    cost_usd=pred.cost_usd,
-                    llm_call_count=1,
-                    summary=step_data["summary"],
-                )
-                recorder.write(context)
-                return
+                try:
+                    extracted = extract_json(action)
+                    if extracted is None:
+                        raise ValueError("No JSON object found in action output")
+                    converted_action = JSONAction(**extracted)
+                except Exception as exc:  # noqa: BLE001
+                    step_data["summary"] = (
+                        "Can not parse the output to a valid action. Please make sure "
+                        "to pick the action from the list with the correct json format!"
+                    )
+                    self.history.append(step_data)
+                    recorder.record_turn(
+                        response=action_output,
+                        action_obs=None,
+                        prompt_tokens=pred.prompt_tokens,
+                        completion_tokens=pred.completion_tokens,
+                        cost_usd=pred.cost_usd,
+                        llm_call_count=1,
+                        summary=f"{step_data['summary']} ({exc})",
+                    )
+                    recorder.populate_context(context)
+                    continue
 
-            try:
-                exec_resp = await self._bridge_call(
-                    environment,
-                    "/execute",
-                    {
-                        "action": action_dict,
-                        "transition_pause": self.options.transition_pause,
-                        "save_screenshot_path": (
-                            f"{CONTAINER_IMAGES_DIR}/step_{step_num:03d}_after.png"
+                # Preserve exact upstream t3a.py index check.
+                if converted_action.action_type in ["click", "long-press", "input-text"]:
+                    if (
+                        converted_action.index is not None
+                        and converted_action.index >= num_ui_elements
+                    ):
+                        step_data["summary"] = (
+                            "The parameter index is out of range. Remember the index "
+                            "must be in the UI element list!"
+                        )
+                        self.history.append(step_data)
+                        recorder.record_turn(
+                            response=action_output,
+                            action_obs=None,
+                            prompt_tokens=pred.prompt_tokens,
+                            completion_tokens=pred.completion_tokens,
+                            cost_usd=pred.cost_usd,
+                            llm_call_count=1,
+                            summary=step_data["summary"],
+                        )
+                        recorder.populate_context(context)
+                        continue
+
+                action_dict = converted_action.as_dict(skip_none=True)
+                if converted_action.action_type == "status":
+                    step_data["summary"] = "Agent thinks the request has been completed."
+                    self.history.append(step_data)
+                    recorder.record_turn(
+                        response=action_output,
+                        action_obs=T3AActionObservation(
+                            action=action_dict,
+                            info={"goal_status": converted_action.goal_status},
                         ),
-                    },
-                    timeout_sec=120,
+                        prompt_tokens=pred.prompt_tokens,
+                        completion_tokens=pred.completion_tokens,
+                        cost_usd=pred.cost_usd,
+                        llm_call_count=1,
+                        summary=step_data["summary"],
+                    )
+                    return
+
+                try:
+                    exec_resp = await self._bridge_call(
+                        environment,
+                        "/execute",
+                        {
+                            "action": action_dict,
+                            "transition_pause": self.options.transition_pause,
+                            "save_screenshot_path": (
+                                f"{CONTAINER_IMAGES_DIR}/step_{step_num:03d}_after.png"
+                            ),
+                        },
+                        timeout_sec=120,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    step_data["summary"] = (
+                        "Some error happened executing the action "
+                        + str(converted_action.action_type)
+                    )
+                    self.history.append(step_data)
+                    recorder.record_turn(
+                        response=action_output,
+                        action_obs=T3AActionObservation(
+                            action=action_dict,
+                            info={"error": str(exc)},
+                        ),
+                        prompt_tokens=pred.prompt_tokens,
+                        completion_tokens=pred.completion_tokens,
+                        cost_usd=pred.cost_usd,
+                        llm_call_count=1,
+                        summary=step_data["summary"],
+                    )
+                    recorder.populate_context(context)
+                    continue
+
+                after_element_list = str(exec_resp.get("after_element_list") or "")
+                sum_prompt = summarize_prompt(
+                    goal,
+                    action,
+                    reason,
+                    before_element_list,
+                    after_element_list,
                 )
-            except Exception as exc:  # noqa: BLE001
+                sum_pred = await asyncio.to_thread(llm.predict_with_usage, sum_prompt)
+                summary_text = sum_pred.text
+                if sum_pred.is_safe is False:
+                    summary_text = "Summary triggered LLM safety classifier."
+
+                step_data["summary_prompt"] = sum_prompt
                 step_data["summary"] = (
-                    "Some error happened executing the action "
-                    + str(converted_action.action_type)
+                    f"Action selected: {action}. {summary_text}"
+                    if sum_pred.raw_response
+                    else "Error calling LLM in summerization phase."
                 )
+                step_data["summary_raw_response"] = sum_pred.raw_response
                 self.history.append(step_data)
+
+                after_rel = f"images/step_{step_num:03d}_after.png"
+                image_path = after_rel if (self.logs_dir / after_rel).exists() else None
                 recorder.record_turn(
                     response=action_output,
                     action_obs=T3AActionObservation(
                         action=action_dict,
-                        info={"error": str(exc)},
+                        image_path=image_path,
+                        info={"summary": step_data["summary"]},
                     ),
-                    prompt_tokens=pred.prompt_tokens,
-                    completion_tokens=pred.completion_tokens,
-                    cost_usd=pred.cost_usd,
-                    llm_call_count=1,
+                    prompt_tokens=pred.prompt_tokens + sum_pred.prompt_tokens,
+                    completion_tokens=pred.completion_tokens + sum_pred.completion_tokens,
+                    cost_usd=pred.cost_usd + sum_pred.cost_usd,
+                    llm_call_count=2,
                     summary=step_data["summary"],
                 )
                 recorder.populate_context(context)
-                continue
-
-            after_element_list = str(exec_resp.get("after_element_list") or "")
-            sum_prompt = summarize_prompt(
-                goal,
-                action,
-                reason,
-                before_element_list,
-                after_element_list,
-            )
-            sum_pred = await asyncio.to_thread(llm.predict_with_usage, sum_prompt)
-            summary_text = sum_pred.text
-            if sum_pred.is_safe is False:
-                summary_text = "Summary triggered LLM safety classifier."
-
-            step_data["summary_prompt"] = sum_prompt
-            step_data["summary"] = (
-                f"Action selected: {action}. {summary_text}"
-                if sum_pred.raw_response
-                else "Error calling LLM in summerization phase."
-            )
-            step_data["summary_raw_response"] = sum_pred.raw_response
-            self.history.append(step_data)
-
-            after_rel = f"images/step_{step_num:03d}_after.png"
-            image_path = after_rel if (self.logs_dir / after_rel).exists() else None
-            recorder.record_turn(
-                response=action_output,
-                action_obs=T3AActionObservation(
-                    action=action_dict,
-                    image_path=image_path,
-                    info={"summary": step_data["summary"]},
-                ),
-                prompt_tokens=pred.prompt_tokens + sum_pred.prompt_tokens,
-                completion_tokens=pred.completion_tokens + sum_pred.completion_tokens,
-                cost_usd=pred.cost_usd + sum_pred.cost_usd,
-                llm_call_count=2,
-                summary=step_data["summary"],
-            )
-            recorder.populate_context(context)
-
-        recorder.write(context)
+        finally:
+            recorder.write(context)
 
     def populate_context_post_run(self, context: AgentContext) -> None:
         result_path = self.logs_dir / "t3a_result.json"
@@ -451,7 +450,6 @@ class T3AAgent(BaseAgent):
     ) -> str:
         result = await environment.exec(
             command=command,
-            env=self.extra_env or None,
             timeout_sec=timeout_sec,
         )
         if result.return_code != 0:

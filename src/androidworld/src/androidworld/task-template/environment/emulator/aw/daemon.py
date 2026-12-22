@@ -8,7 +8,8 @@ process).
 Runs two HTTP servers sharing `STATE["env"]` under `LOCK`:
 1. Private scoring server on 127.0.0.1:5000 (unreachable from `main`):
      GET  /ready  -> 200 once the emulator is up and task.initialize_task() has finished
-     POST /score  -> for state tasks:  {"mode": "state", "score": float}
+     POST /score  -> requires `Authorization: Bearer <token>` from `/var/run/aw/score.token` (0600);
+                     for state tasks:  {"mode": "state", "score": float}
                      for answer tasks: {"mode": "answer", "match_types": [...],
                                         "tolerance": float|None, "expected_answers": [...]}
 2. Non-secret observation/action RPC bridge on 0.0.0.0:5002 (for `main` T3AAgent/oracle):
@@ -20,10 +21,12 @@ Runs two HTTP servers sharing `STATE["env"]` under `LOCK`:
 """
 import base64
 import datetime
+import hmac
 import io
 import json
 import os
 import pickle
+import secrets
 import shutil
 import sys
 import threading
@@ -35,10 +38,31 @@ from pathlib import Path
 TASK_SPEC_PATH = Path("/opt/aw/task_spec.json")
 APPS_MARKER = Path("/opt/aw/.apps_ready")
 CACHED_A11Y_APK = Path("/tmp/android_world/app_data/2024.05.13-accessibility_forwarder.apk")
+SCORE_TOKEN_PATH = Path(os.environ.get("AW_SCORE_TOKEN_PATH", "/var/run/aw/score.token"))
+SCORE_TOKEN = ""
 SPEC = None
 STATE = {"ready": False, "error": None, "env": None, "task": None}
 LOCK = threading.Lock()
 DATE_FORMAT = "%B %d %Y"
+
+
+def _init_score_token() -> str:
+    """Generate and atomically persist a per-trial 0600 bearer token for POST /score."""
+    global SCORE_TOKEN
+    token = secrets.token_hex(32)
+    SCORE_TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = SCORE_TOKEN_PATH.with_name(SCORE_TOKEN_PATH.name + ".tmp")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.chmod(fd, 0o600)
+        os.write(fd, (token + "\n").encode("ascii"))
+    finally:
+        os.close(fd)
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, SCORE_TOKEN_PATH)
+    os.chmod(SCORE_TOKEN_PATH, 0o600)
+    SCORE_TOKEN = token
+    return token
 
 
 def _get_spec() -> dict:
@@ -88,7 +112,7 @@ def _build_task(spec: dict | None = None):
     return cls(params)
 
 
-def _init():
+def _init(exit_on_error: bool = False):
     try:
         _install_cached_a11y_apk_hook()
         from android_world.env import env_launcher
@@ -106,14 +130,16 @@ def _init():
         if first:
             APPS_MARKER.touch()
         task = _build_task(spec)
-        assert task.goal == spec["goal"], "goal mismatch vs. exported spec"
         task.initialize_task(env)
+        assert task.goal == spec["goal"], "goal mismatch vs. exported spec"
         _reset_home_and_ui(env, go_home=bool(getattr(task, "start_on_home_screen", True)))
         STATE.update(env=env, task=task, ready=True)
         print("[aw-daemon] ready", flush=True)
     except Exception:  # noqa: BLE001
         STATE["error"] = traceback.format_exc()
         print(STATE["error"], file=sys.stderr, flush=True)
+        if exit_on_error:
+            os._exit(1)
 
 
 def _fmt_expected_answer(a) -> str:
@@ -285,15 +311,19 @@ class H(BaseHTTPRequestHandler):
         self._send(404, {})
 
     def do_POST(self):  # noqa: N802
+        if self.path != "/score":
+            return self._send(404, {})
+        auth = self.headers.get("Authorization") or ""
+        expected = f"Bearer {SCORE_TOKEN}" if SCORE_TOKEN else ""
+        if not expected or not hmac.compare_digest(auth, expected):
+            return self._send(401, {"error": "unauthorized"})
         if not STATE["ready"]:
             return self._send(503, {"error": STATE["error"] or "not ready"})
         try:
             with LOCK:
-                if self.path == "/score":
-                    return self._send(200, _score())
+                return self._send(200, _score())
         except Exception:  # noqa: BLE001
             return self._send(500, {"error": traceback.format_exc()})
-        self._send(404, {})
 
     def log_message(self, *a):  # quiet
         pass
@@ -350,7 +380,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     _get_spec()
-    threading.Thread(target=_init, daemon=True).start()
+    _init_score_token()
+    threading.Thread(target=_init, kwargs={"exit_on_error": True}, daemon=True).start()
     bridge_port = int(os.environ.get("AW_BRIDGE_PORT", "5002"))
     bridge_srv = ThreadingHTTPServer(("0.0.0.0", bridge_port), BridgeHandler)
     threading.Thread(target=bridge_srv.serve_forever, daemon=True).start()

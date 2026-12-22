@@ -22,7 +22,10 @@ RUN wget -q https://dl.google.com/android/repository/commandlinetools-linux-1107
     && rm /tmp/*.zip
 RUN yes | sdkmanager --licenses >/dev/null \
     && sdkmanager --no_https "system-images;android-33;google_apis;x86_64" "platforms;android-33" \
-       "build-tools;33.0.0" platform-tools emulator
+       "build-tools;33.0.0" emulator \
+    && curl -fsSL https://dl.google.com/android/repository/platform-tools_r35.0.2-linux.zip -o /tmp/platform-tools.zip \
+    && unzip -q /tmp/platform-tools.zip -d "${ANDROID_HOME}" \
+    && rm -f /tmp/platform-tools.zip
 RUN echo "no" | avdmanager create avd --force --name AndroidWorldAvd --device pixel_6 \
     --package "system-images;android-33;google_apis;x86_64" \
     && sed -i 's/^hw\.keyboard = no$/hw.keyboard = yes/' /root/.android/avd/AndroidWorldAvd.avd/config.ini \
@@ -52,4 +55,3 @@ COPY task_spec.json /opt/aw/task_spec.json
 RUN chmod +x /opt/aw/*.sh && mkdir -p /var/run/aw /logs/aw /workspace
 WORKDIR /workspace
 ENTRYPOINT ["/opt/aw/entrypoint.sh"]
-CMD ["sleep", "infinity"]

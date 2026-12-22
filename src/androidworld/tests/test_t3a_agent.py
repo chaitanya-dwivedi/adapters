@@ -34,7 +34,7 @@ UPSTREAM_M3A_UTILS_PY = (
 )
 TASKS_JSON = ADAPTER_SRC / "androidworld" / "tasks.json"
 
-for p in (str(ADAPTER_SRC), str(REPO_ROOT)):
+for p in (str(ADAPTER_SRC), str(PROJECT_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -74,10 +74,7 @@ if _HAS_HARBOR:
 else:
     T3AAgent = Any  # type: ignore[misc,assignment]
 
-try:
-    from original_parity_runner import run_parity  # noqa: E402
-except ImportError:
-    run_parity = None  # type: ignore[assignment]
+from original_parity_runner import run_parity  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -564,6 +561,7 @@ class _FakeDockerEnvironment:
         self.fake_env = fake_env
         self.uploaded_files: list[tuple[Path, str]] = []
         self.exec_commands: list[str] = []
+        self.exec_envs: list[dict[str, str] | None] = []
         self.answer_written: str | None = None
 
     @staticmethod
@@ -582,8 +580,9 @@ class _FakeDockerEnvironment:
         cwd: str | None = None,
         timeout_sec: int | None = None,
     ) -> SimpleNamespace:
-        _ = user, env, cwd, timeout_sec
+        _ = user, cwd, timeout_sec
         self.exec_commands.append(command)
+        self.exec_envs.append(env)
         if "env_bridge.py call" not in command:
             return SimpleNamespace(return_code=0, stdout="", stderr="")
 
@@ -802,6 +801,7 @@ def test_t3a_agent_and_upstream_t3a_produce_identical_prompts_and_actions(
         assert any("/opt/aw/wait_for_emulator.sh" in cmd for cmd in hb_env.exec_commands)
         assert not any("/opt/aw/boot.sh" in cmd or "/opt/aw/client.py" in cmd for cmd in hb_env.exec_commands)
         await hb_agent.run("Wrapper instruction ignored in favor of task_spec goal", hb_env, ctx)  # type: ignore[arg-type]
+        assert all(e is None for e in hb_env.exec_envs), "extra_env must not be passed to environment.exec()"
 
         # Exact prompt parity at every action selection and summarization call!
         assert harbor_prompts == up_prompts
@@ -931,6 +931,81 @@ def test_t3a_agent_safety_classifier_triggers_infeasible(
     asyncio.run(_run())
 
 
+def test_t3a_agent_exec_no_env_leak_and_persists_trajectory_on_state_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("harbor")
+
+    for exc_cls in (RuntimeError, asyncio.CancelledError):
+        async def _run(err_cls=exc_cls) -> None:
+            states = [
+                (
+                    (1080, 2400),
+                    [
+                        UIElement(
+                            text="Settings",
+                            bbox_pixels=BoundingBox(10, 200, 100, 200),
+                            is_clickable=True,
+                            is_visible=True,
+                        )
+                    ],
+                )
+            ]
+            responses = [
+                'Reason: Click Settings.\nAction: {"action_type": "click", "index": 0}',
+                "Clicked Settings.",
+            ]
+            idx_box = {"i": 0}
+
+            def fake_post(self, url, headers, payload):
+                _ = url, headers, payload
+                text = responses[idx_box["i"]]
+                idx_box["i"] += 1
+                return {
+                    "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 25, "completion_tokens": 5},
+                }
+
+            monkeypatch.setattr(T3ALlmClient, "_post_json", fake_post)
+
+            class _FailingSecondStateEnv(_FakeDockerEnvironment):
+                def __init__(self, *a, **kw):
+                    super().__init__(*a, **kw)
+                    self.state_calls = 0
+
+                async def exec(self, *, command: str, **kw):
+                    if "--endpoint /state" in command:
+                        self.state_calls += 1
+                        if self.state_calls >= 2:
+                            raise err_cls("bridge /state failed on step 2")
+                    return await super().exec(command=command, **kw)
+
+            hb_env = _FailingSecondStateEnv(
+                {"name": "ErrorPersistTask", "goal": "Do Z", "complexity": 1.0},
+                _FakeUpstreamEnv(states),
+            )
+            logs_dir = tmp_path / err_cls.__name__
+            agent = T3AAgent(
+                logs_dir=logs_dir,
+                model_name="gpt-4o-2024-11-20",
+                extra_env={"OPENAI_API_KEY": "sk-must-not-leak"},
+            )
+            ctx = AgentContext()
+            await agent.setup(hb_env)  # type: ignore[arg-type]
+            with pytest.raises(err_cls):
+                await agent.run("Do Z", hb_env, ctx)  # type: ignore[arg-type]
+
+            assert all(e is None for e in hb_env.exec_envs)
+            assert (logs_dir / "trajectory.json").is_file()
+            assert (logs_dir / "t3a_result.json").is_file()
+            saved = json.loads((logs_dir / "t3a_result.json").read_text(encoding="utf-8"))
+            assert saved["context"]["n_input_tokens"] == 50
+            assert saved["context"]["n_output_tokens"] == 10
+
+        asyncio.run(_run())
+
+
 # ---------------------------------------------------------------------------
 # 4. Container env_bridge isolation & answer-file tests
 # ---------------------------------------------------------------------------
@@ -1014,9 +1089,14 @@ def test_env_bridge_answer_action_writes_workspace_answer_file(
 # ---------------------------------------------------------------------------
 
 
-def test_parity_runner_loads_exact_35_tasks_and_recipe_seed_index_1() -> None:
-    if run_parity is None:
-        pytest.skip("External original_parity_runner is not present in standalone adapters clone")
+def test_parity_runner_loads_exact_35_tasks_and_recipe_seed_index_1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner_src = Path(run_parity.__file__).read_text(encoding="utf-8")
+    assert "OpenAI-compatible / Anthropic endpoint" in runner_src
+    assert "http://" not in runner_src and "https://" not in runner_src
+    assert Path(run_parity.DEFAULT_TASKS_JSON) == TASKS_JSON
+
     adapter_tasks = AndroidWorldAdapter(Path("/tmp/unused"), split="parity")._select()
     runner_tasks = run_parity.load_task_entries(TASKS_JSON, split="parity")
 
@@ -1077,26 +1157,67 @@ def test_parity_runner_loads_exact_35_tasks_and_recipe_seed_index_1() -> None:
     assert inst.params["seed"] == recipe_entry["seed"]
     assert inst.goal == recipe_entry["goal"]
 
+    # Verify IR task (family == "abc") validates post-init goal on a seeded copy
+    # while leaving the returned task instance with raw pre-init params
+    ir_entry = next(e for e in full_tasks if e["name"] == "SimpleCalendarEventsOnDate")
+    fake_ir_entry = dict(ir_entry)
+    fake_ir_entry["params_pickle_b64"] = base64.b64encode(
+        pickle.dumps({"seed": ir_entry["seed"], "date": "October 24 2023"}, protocol=4)
+    ).decode()
+
+    class _FakeIrTask:
+        def __init__(self, params: dict[str, Any]):
+            self.params = dict(params)
+            self.task = SimpleNamespace(initialized=False)
+
+        @property
+        def goal(self) -> str:
+            return (
+                f"What events do I have {self.params['date']} in Simple Calendar Pro? "
+                "Answer with the titles only. If there are multiple titles, format your answer as a comma separated list."
+            )
+
+    ir_pkg = types.ModuleType("android_world.task_evals.information_retrieval")
+    ir_pkg.__path__ = []  # type: ignore[attr-defined]
+    ir_mod = types.ModuleType("android_world.task_evals.information_retrieval.information_retrieval")
+    ir_mod._maybe_replace_date = lambda p: p.__setitem__("date", "October 24")  # type: ignore[attr-defined]
+    proto_mod = types.ModuleType("android_world.task_evals.information_retrieval.proto_utils")
+    proto_mod.initialize_proto = lambda t, p: setattr(t, "initialized", True)  # type: ignore[attr-defined]
+    aw_pkg = types.ModuleType("android_world")
+    aw_pkg.__path__ = []  # type: ignore[attr-defined]
+    te_pkg = types.ModuleType("android_world.task_evals")
+    te_pkg.__path__ = []  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "android_world", aw_pkg)
+    monkeypatch.setitem(sys.modules, "android_world.task_evals", te_pkg)
+    monkeypatch.setitem(sys.modules, "android_world.task_evals.information_retrieval", ir_pkg)
+    monkeypatch.setitem(sys.modules, "android_world.task_evals.information_retrieval.information_retrieval", ir_mod)
+    monkeypatch.setitem(sys.modules, "android_world.task_evals.information_retrieval.proto_utils", proto_mod)
+
+    ir_inst = run_parity.instantiate_task_from_entry(
+        fake_ir_entry, {"SimpleCalendarEventsOnDate": _FakeIrTask}
+    )
+    assert ir_inst.params["date"] == "October 24 2023"  # still pre-init
+    assert ir_inst.task.initialized is False
+
 
 def test_parity_runner_dry_run_cli(capsys: pytest.CaptureFixture[str]) -> None:
-    if run_parity is None:
-        pytest.skip("External original_parity_runner is not present in standalone adapters clone")
-    rc = run_parity.main(
-        [
-            "--model",
-            "gpt-4-turbo-2024-04-09",
-            "--split",
-            "parity",
-            "--dry-run",
-        ]
-    )
-    assert rc == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out["split"] == "parity"
-    assert out["task_count"] == 35
-    assert out["temperature"] == 0.0
-    assert out["max_tokens"] == 1000
-    assert len(out["tasks"]) == 35
-    assert all(
-        t["step_budget"] == allocate_step_budget(t["complexity"]) for t in out["tasks"]
-    )
+    for split, expected_count in (("parity", 35), ("full", 116)):
+        rc = run_parity.main(
+            [
+                "--model",
+                "gpt-4-turbo-2024-04-09",
+                "--split",
+                split,
+                "--dry-run",
+            ]
+        )
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["split"] == split
+        assert out["task_count"] == expected_count
+        assert out["temperature"] == 0.0
+        assert out["max_tokens"] == 1000
+        assert len(out["tasks"]) == expected_count
+        assert all(
+            t["step_budget"] == allocate_step_budget(t["complexity"]) for t in out["tasks"]
+        )

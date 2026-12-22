@@ -226,13 +226,17 @@ def test_boot_sh_syntax_and_hardening_guards() -> None:
     res = subprocess.run(["bash", "-n", str(BOOT_SH)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
 
-    # Must use bracket trick in pgrep, auto-restarting adb -a server, gRPC + CDP socat proxies (never 5000),
-    # wait-for-device after adb root, and check boot_completed
+    # Must use set -euo pipefail, bracket trick in pgrep, auto-restarting adb -a server,
+    # CDP socat proxy (NO cross-container 18554 gRPC tunnel, keep local -grpc 8554),
+    # wait-for-device after adb root, check boot_completed, and exec daemon.py as PID 1.
+    assert "set -euo pipefail" in text
     assert 'pgrep -f "[a]w/daemon.py"' in text
     assert "adb -a -P 5037 nodaemon server" in text
-    assert "TCP-LISTEN:18554,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:8554" in text
+    assert "TCP-LISTEN:18554" not in text
+    assert "18554" not in text
+    assert "-grpc 8554" in text
     assert "TCP-LISTEN:19222,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:9222" in text
-    assert "5000" not in text.split("\n", 5)[-1] or "127.0.0.1:5000" not in text
+    assert "5000" not in text.split("\n", 8)[-1]
     assert "adb root" in text
     assert "adb wait-for-device" in text
     assert text.index("adb root") < text.index("adb wait-for-device")
@@ -243,6 +247,9 @@ def test_boot_sh_syntax_and_hardening_guards() -> None:
     assert "package_verifier_enable 0" in text
     assert "verifier_verify_adb_installs 0" in text
     assert "GRPC_VERBOSITY=ERROR" in text
+    assert "exec 9>&-" in text
+    assert "exec python3 /opt/aw/daemon.py" in text
+    assert "nohup python3 /opt/aw/daemon.py" not in text
 
 
 def test_boot_sh_executes_wait_for_device_after_adb_root_with_mock_binaries(tmp_path: Path) -> None:
@@ -325,11 +332,11 @@ esac
         for _ in range(40):
             if socat_log.is_file():
                 s_txt = socat_log.read_text(encoding="utf-8")
-                if "18554" in s_txt and "19222" in s_txt:
+                if "19222" in s_txt:
                     break
             time.sleep(0.05)
         socat_text = socat_log.read_text(encoding="utf-8")
-        assert "TCP-LISTEN:18554,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:8554" in socat_text
+        assert "18554" not in socat_text
         assert "TCP-LISTEN:19222,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:9222" in socat_text
     finally:
         if adb_pid_file.is_file():
@@ -346,7 +353,10 @@ def test_docker_compose_yaml_passes_kvm_and_healthcheck() -> None:
     assert "/dev/kvm" in text
     assert "privileged: true" not in text
     assert "cap_add" not in text
-    assert "ANDROIDWORLD_ALLOW_TCG" in text
+    assert "ANDROIDWORLD_ALLOW_TCG" not in text
+    assert "sleep infinity" not in text
+    assert "AW_EMULATOR_GRPC_PORT" not in text
+    assert "18554" not in text
     assert "http://127.0.0.1:5000/ready" in text
     assert "AW_EMULATOR_HOST: emulator" in text
     assert "AW_EMULATOR_BRIDGE_PORT" in text
@@ -355,11 +365,12 @@ def test_docker_compose_yaml_passes_kvm_and_healthcheck() -> None:
 
 
 def test_dockerfile_defines_android_home_and_sdk_root() -> None:
-    # Main agent Dockerfile: lightweight, no AVD/KVM/secrets
+    # Main agent Dockerfile: lightweight, no AVD/KVM/secrets, pinned platform-tools
     main_text = DOCKERFILE_PATH.read_text(encoding="utf-8")
     assert "ENV ANDROID_HOME=/opt/android" in main_text
     assert "ENV ANDROID_SDK_ROOT=/opt/android" in main_text
     assert "${ANDROID_HOME}/platform-tools" in main_text
+    assert "platform-tools-latest-linux.zip" not in main_text
     assert "Pillow==" in main_text
     assert "websocket-client==" in main_text
     assert "socat" in main_text
@@ -370,12 +381,18 @@ def test_dockerfile_defines_android_home_and_sdk_root() -> None:
     assert "GRPC_VERBOSITY=ERROR" in main_text
     assert "GRPC_ENABLE_FORK_SUPPORT=0" in main_text
 
-    # Emulator sidecar Dockerfile: full SDK + AVD + socat, no oracles.py
+    # Emulator sidecar Dockerfile: full SDK + AVD + socat, matching pinned platform-tools, no sleep infinity CMD
     emu_text = EMU_DOCKERFILE_PATH.read_text(encoding="utf-8")
     assert "ENV ANDROID_HOME=/opt/android" in emu_text
     assert "ENV ANDROID_SDK_ROOT=/opt/android" in emu_text
     assert "${ANDROID_HOME}/platform-tools" in emu_text
     assert "${ANDROID_HOME}/emulator" in emu_text
+    assert "platform-tools-latest-linux.zip" not in emu_text
+    for seg in re.split(r"&&|\n", re.sub(r"\\\n", " ", emu_text)):
+        if "sdkmanager" in seg:
+            assert "platform-tools" not in seg
+    assert 'ENTRYPOINT ["/opt/aw/entrypoint.sh"]' in emu_text
+    assert 'CMD ["sleep", "infinity"]' not in emu_text
     assert "socat" in emu_text
     assert "Pillow==" in emu_text
     assert "websocket-client==" in emu_text
@@ -387,6 +404,13 @@ def test_dockerfile_defines_android_home_and_sdk_root() -> None:
     assert "OsmAndApp.MAP_NAMES" in emu_text
     assert "apps.download_app_data" in emu_text
     assert "2024.05.13-accessibility_forwarder.apk" in emu_text
+
+    # Both Dockerfiles pin the exact same versioned platform-tools zip URL
+    url_re = re.compile(r"https://dl\.google\.com/android/repository/platform-tools_r[0-9.]+-linux\.zip")
+    main_urls = url_re.findall(main_text)
+    emu_urls = url_re.findall(emu_text)
+    assert len(main_urls) == 1
+    assert main_urls == emu_urls
 
 
 def test_client_py_handles_non_json_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -420,6 +444,11 @@ def test_daemon_py_isolation_and_home_reset_guards() -> None:
     assert "start_on_home_screen" in text
     assert "press_home_button" in text
     assert "hide_automation_ui()" in text
+    assert "hmac.compare_digest" in text
+    assert "SCORE_TOKEN" in text
+    assert "exit_on_error" in text
+    assert "os._exit(1)" in text
+    assert text.index("task.initialize_task(env)") < text.index('assert task.goal == spec["goal"]')
     tree = ast.parse(text)
     reset_calls = [
         node

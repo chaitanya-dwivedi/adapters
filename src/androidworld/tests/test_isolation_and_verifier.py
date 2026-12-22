@@ -180,32 +180,49 @@ def test_task_toml_and_docker_compose_schema_v030(tmp_path: Path) -> None:
         main = compose["services"]["main"]
         assert emu["build"]["context"] == "./emulator"
         assert "/dev/kvm" in emu["devices"]
+        assert "command" not in emu
+        assert "environment" not in emu or "ANDROIDWORLD_ALLOW_TCG" not in (emu.get("environment") or {})
         assert "http://127.0.0.1:5000/ready" in " ".join(emu["healthcheck"]["test"])
         assert main["build"]["context"] == "."
         assert main["depends_on"]["emulator"]["condition"] == "service_healthy"
         assert main["environment"]["AW_EMULATOR_HOST"] == "emulator"
         assert str(main["environment"]["AW_EMULATOR_ADB_PORT"]) == "5037"
-        assert str(main["environment"]["AW_EMULATOR_GRPC_PORT"]) == "18554"
+        assert "AW_EMULATOR_GRPC_PORT" not in main["environment"]
         assert str(main["environment"]["AW_EMULATOR_BRIDGE_PORT"]) == "5002"
         assert str(main["environment"]["AW_EMULATOR_CDP_PORT"]) == "19222"
     except ImportError:
         assert "context: ./emulator" in compose_text
         assert "context: ." in compose_text
         assert "condition: service_healthy" in compose_text
+    assert "sleep infinity" not in compose_text
+    assert "ANDROIDWORLD_ALLOW_TCG" not in compose_text
+    assert "18554" not in compose_text
 
-    # 3) Double-socat CDP tunnel scripts in main & emulator
+    # 3) Double-socat CDP tunnel scripts in main & emulator (and NO cross-container 18554/8554 gRPC tunnel)
     for sh_name in ("agent_entrypoint.sh", "wait_for_emulator.sh"):
         sh_txt = (task_dir / "environment" / sh_name).read_text(encoding="utf-8")
         assert "TCP-LISTEN:9222,bind=127.0.0.1,reuseaddr,fork" in sh_txt
         assert "AW_EMULATOR_CDP_PORT:-19222" in sh_txt
+        assert "TCP-LISTEN:8554" not in sh_txt
+        assert "18554" not in sh_txt
+        assert "AW_EMULATOR_GRPC_PORT" not in sh_txt
     boot_txt = (task_dir / "environment" / "emulator" / "aw" / "boot.sh").read_text(encoding="utf-8")
     assert "TCP-LISTEN:19222,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:9222" in boot_txt
+    assert "TCP-LISTEN:18554" not in boot_txt
+    assert "18554" not in boot_txt
+    assert "-grpc 8554" in boot_txt
+    assert "exec python3 /opt/aw/daemon.py" in boot_txt
+    ep_txt = (task_dir / "environment" / "emulator" / "aw" / "entrypoint.sh").read_text(encoding="utf-8")
+    assert "exec /opt/aw/boot.sh" in ep_txt
+    assert "nohup" not in ep_txt
 
-    # 4) Verify emulator/Dockerfile RUN python3 -c '...' snippet parses cleanly after Dockerfile line-continuation collapse
+    # 4) Verify emulator/Dockerfile RUN python3 -c '...' snippet parses cleanly & has no sleep infinity CMD
     import ast
     import re
 
     emu_df_raw = (task_dir / "environment" / "emulator" / "Dockerfile").read_text(encoding="utf-8")
+    assert 'ENTRYPOINT ["/opt/aw/entrypoint.sh"]' in emu_df_raw
+    assert 'CMD ["sleep", "infinity"]' not in emu_df_raw
     emu_df_collapsed = re.sub(r"\\\n", "", emu_df_raw)
     m = re.search(r"RUN python3 -c '([^']+)'", emu_df_collapsed)
     assert m is not None, "Expected RUN python3 -c '...' prefetch command in emulator/Dockerfile"
@@ -418,20 +435,118 @@ def test_client_py_score_out_atomic_and_error_cleanup(
 ) -> None:
     client_mod = _load_module("aw_client_atomic", AW_DIR / "client.py")
     out_file = tmp_path / "var" / "run" / "aw" / "score.json"
+    token_file = tmp_path / "var" / "run" / "aw" / "score.token"
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    token_file.write_text("deadbeef1234\n", encoding="utf-8")
+    monkeypatch.setenv("AW_SCORE_TOKEN_PATH", str(token_file))
 
-    # Success writes atomically
+    seen_headers: list[dict[str, str] | None] = []
+
+    def _ok_call(path, method="GET", timeout=900, headers=None):
+        seen_headers.append(headers)
+        return (200, {"mode": "state", "score": 1.0})
+
+    # Success attaches Bearer token and writes atomically
     monkeypatch.setattr(client_mod, "wait", lambda max_s=1500: True)
-    monkeypatch.setattr(client_mod, "call", lambda path, method="GET", timeout=900: (200, {"mode": "state", "score": 1.0}))
+    monkeypatch.setattr(client_mod, "call", _ok_call)
     rc = client_mod.main(["score", "--out", str(out_file)])
     assert rc == 0
+    assert seen_headers == [{"Authorization": "Bearer deadbeef1234"}]
     assert json.loads(out_file.read_text(encoding="utf-8")) == {"mode": "state", "score": 1.0}
     assert not (out_file.with_name(out_file.name + ".tmp")).exists()
 
     # Error removes stale file and exits non-zero
-    monkeypatch.setattr(client_mod, "call", lambda path, method="GET", timeout=900: (500, {"error": "crash"}))
+    monkeypatch.setattr(client_mod, "call", lambda path, method="GET", timeout=900, headers=None: (500, {"error": "crash"}))
     rc = client_mod.main(["score", "--out", str(out_file)])
     assert rc == 1
     assert not out_file.exists()
+
+    # Missing or empty token fails cleanly without writing --out
+    token_file.write_text("   \n", encoding="utf-8")
+    rc = client_mod.main(["score", "--out", str(out_file)])
+    assert rc == 1
+    assert not out_file.exists()
+
+    token_file.unlink()
+    rc = client_mod.main(["score", "--out", str(out_file)])
+    assert rc == 1
+    assert not out_file.exists()
+
+
+def test_daemon_score_bearer_auth_and_token_permissions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stat
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    daemon_mod = _load_module("aw_daemon_auth_test", AW_DIR / "daemon.py")
+    client_mod = _load_module("aw_client_auth_test", AW_DIR / "client.py")
+    token_path = tmp_path / "run" / "score.token"
+    monkeypatch.setattr(daemon_mod, "SCORE_TOKEN_PATH", token_path)
+    token = daemon_mod._init_score_token()
+    assert len(token) == 64
+    assert token_path.read_text(encoding="utf-8").strip() == token
+    assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
+    assert daemon_mod.SCORE_TOKEN == token
+
+    daemon_mod.SPEC = {"name": "FakeTask", "goal": "G", "answer_task": False}
+    daemon_mod.STATE.update(ready=False, error=None, env=SimpleNamespace(), task=SimpleNamespace(is_successful=lambda _e: 1.0))
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), daemon_mod.H)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        def _req(method: str, path: str, headers: dict[str, str] | None = None):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                method=method,
+                data=b"" if method == "POST" else None,
+                headers=headers or {},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read().decode("utf-8"))
+
+        # GET /ready is unauthenticated (503 before ready, 200 after ready)
+        code, body = _req("GET", "/ready")
+        assert code == 503 and body == {"ready": False}
+        daemon_mod.STATE["ready"] = True
+        code, body = _req("GET", "/ready")
+        assert code == 200 and body == {"ready": True}
+
+        # POST /score without token -> 401
+        code, body = _req("POST", "/score")
+        assert code == 401 and body == {"error": "unauthorized"}
+
+        # POST /score with wrong token -> 401
+        code, body = _req("POST", "/score", {"Authorization": "Bearer wrong-token"})
+        assert code == 401 and body == {"error": "unauthorized"}
+
+        # POST /score with valid token -> 200
+        code, body = _req("POST", "/score", {"Authorization": f"Bearer {token}"})
+        assert code == 200 and body == {"mode": "state", "score": 1.0}
+
+        # End-to-end client.py score against live H server
+        out_file = tmp_path / "score.json"
+        monkeypatch.setattr(client_mod, "BASE", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("AW_SCORE_TOKEN_PATH", str(token_path))
+        assert client_mod.main(["score", "--out", str(out_file)]) == 0
+        assert json.loads(out_file.read_text(encoding="utf-8")) == {"mode": "state", "score": 1.0}
+
+        # Missing token fails cleanly via client.py
+        monkeypatch.setenv("AW_SCORE_TOKEN_PATH", str(tmp_path / "missing.token"))
+        assert client_mod.main(["score", "--out", str(out_file)]) == 1
+        assert not out_file.exists()
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 # ---------------------------------------------------------------------------
@@ -457,11 +572,13 @@ def test_daemon_init_resets_home_and_hides_ui_and_scores_both_modes(
                 events.append(("hide_automation_ui", None))
 
         class _FakeTask:
-            goal = "Test Goal"
+            goal = "Pre-init Goal"
             start_on_home_screen = start_on_home
 
             def initialize_task(self, env: Any) -> None:
                 events.append(("initialize_task", env))
+                # Mimic IR date rewording during initialize_task; daemon must check goal AFTER init.
+                self.goal = "Test Goal"
 
             def is_successful(self, env: Any) -> float:
                 return 0.5
@@ -562,6 +679,66 @@ def test_daemon_init_resets_home_and_hides_ui_and_scores_both_modes(
     }
 
 
+def test_daemon_init_exit_on_error_calls_os_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    daemon_mod = _load_module("aw_daemon_exit_on_err", AW_DIR / "daemon.py")
+    monkeypatch.setattr(daemon_mod, "TASK_SPEC_PATH", tmp_path / "missing_spec.json")
+    exit_codes: list[int] = []
+    monkeypatch.setattr(daemon_mod.os, "_exit", lambda code: exit_codes.append(code))
+
+    # Default exit_on_error=False records STATE["error"] without exiting
+    daemon_mod._init()
+    assert daemon_mod.STATE["error"] is not None
+    assert exit_codes == []
+
+    # exit_on_error=True calls os._exit(1) so PID 1 fails fast
+    daemon_mod._init(exit_on_error=True)
+    assert exit_codes == [1]
+
+
+def test_tasks_json_post_init_ir_goals() -> None:
+    tasks_path = ADAPTER_SRC / "androidworld" / "tasks.json"
+    by_name = {t["name"]: t for t in json.loads(tasks_path.read_text(encoding="utf-8"))}
+
+    # 6 updated full-split IR post-init goals
+    assert by_name["SimpleCalendarAnyEventsOnDate"]["goal"] == (
+        "Do I have any events October 28 in Simple Calendar Pro? "
+        "Answer with the titles only. If there are multiples titles, format your answer in a comma separated list."
+    )
+    assert by_name["SimpleCalendarEventsInTimeRange"]["goal"] == (
+        "Do I have any events between 4:15pm and 8pm Friday in Simple Calendar Pro? "
+        "Answer with the titles only. If there are multiples titles, format your answer in a comma separated list."
+    )
+    assert by_name["SimpleCalendarEventsOnDate"]["goal"] == (
+        "What events do I have October 24 in Simple Calendar Pro? "
+        "Answer with the titles only. If there are multiple titles, format your answer as a comma separated list."
+    )
+    assert by_name["SportsTrackerActivitiesOnDate"]["goal"] == (
+        "What activities did I do October 01 in the OpenTracks app? "
+        "Answer with the activity type only. If there are multiple types, format your answer in a comma separated list."
+    )
+    assert by_name["SportsTrackerTotalDistanceForCategoryOverInterval"]["goal"] == (
+        "What was the total distance covered for kayaking activities in the OpenTracks app from October 09 2023 to October 10 2023? "
+        "Express your answer as a single number in meters rounded to the nearest integer."
+    )
+    assert by_name["TasksIncompleteTasksOnDate"]["goal"] == (
+        "What incomplete tasks do I have still have to do by Thursday in Tasks app? "
+        "Answer with the titles only. If there are multiples titles, format your answer in a comma separated list."
+    )
+
+    # 2 parity IR goals unchanged (October 27 2023 and October 16 2023)
+    assert by_name["SimpleCalendarEventOnDateAtTime"]["goal"] == (
+        "What is on my schedule for October 27 2023 at 8:00pm in Simple Calendar Pro? "
+        "Answer with the titles only. If there are multiples titles, format your answer in a comma separated list."
+    )
+    assert by_name["TasksCompletedTasksForDate"]["goal"] == (
+        "Which tasks have I completed for October 16 2023 in Tasks app? "
+        "Answer with the titles only. If there are multiples titles, format your answer in a comma separated list."
+    )
+
+
 def test_daemon_port_5002_bridge_isolation_and_env_bridge_remote_proxy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -651,6 +828,7 @@ def test_daemon_port_5002_bridge_isolation_and_env_bridge_remote_proxy(
     monkeypatch.setitem(sys.modules, "android_world.env.json_action", json_action_mod)
     monkeypatch.setitem(sys.modules, "android_world.agents.t3a", t3a_mod)
 
+    daemon_mod.SCORE_TOKEN = "SECRET_SCORE_BEARER_TOKEN_12345"
     daemon_mod.SPEC = {
         "name": "SystemWifiTurnOff",
         "goal": "Turn off Wi-Fi",
@@ -693,6 +871,7 @@ def test_daemon_port_5002_bridge_isolation_and_env_bridge_remote_proxy(
             code, raw = _req(method, bad_path)
             assert code == 404, f"{method} {bad_path} should be 404 on port 5002, got {code}"
             assert "SECRET_PICKLE_PAYLOAD" not in raw
+            assert "SECRET_SCORE_BEARER_TOKEN_12345" not in raw
             assert "params_repr" not in raw
 
         # 3) Reset with go_home=False skips press_home_button, still hides UI, never calls env.reset()
@@ -1078,33 +1257,14 @@ def test_adapter_cli_flag_validation(tmp_path: Path) -> None:
 
 
 def test_clean_clone_pytest_collects_and_passes_without_external_dirs(tmp_path: Path) -> None:
-    """Simulate a fresh clone of `adapters/src/androidworld` where `ref/android_world`
-    and `original_parity_runner` do not exist: pytest must collect 0 errors and pass."""
-    conftest = tmp_path / "sitecustomize.py"
-    conftest.write_text(
-        """import importlib.abc
-import sys
-
-class _BlockExternal(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == "original_parity_runner" or fullname.startswith("original_parity_runner."):
-            raise ImportError(f"blocked in clean-clone test: {fullname}")
-        return None
-
-sys.meta_path.insert(0, _BlockExternal())
-""",
-        encoding="utf-8",
-    )
-    # Run pytest on a minimal probe invoking collection of test_t3a_agent.py & test_oracle_static.py
+    """Simulate a fresh clone of `adapters/src/androidworld` where external `ref/android_world`
+    does not exist (while in-package `original_parity_runner/` is present): pytest must collect
+    0 errors and pass."""
     probe = tmp_path / "probe.py"
     probe.write_text(
         f"""import sys
 from pathlib import Path
 import pytest
-
-sys.path.insert(0, {str(tmp_path)!r})
-import sitecustomize  # noqa: F401
-import importlib.util
 
 # Override REF_AW_ROOT / UPSTREAM_T3A_PY after import via a tiny pytest plugin
 class _HideRefPlugin:
@@ -1127,7 +1287,7 @@ raise SystemExit(rc)
         encoding="utf-8",
     )
     env = os.environ.copy()
-    env["PYTHONPATH"] = f"{tmp_path}{os.pathsep}{ADAPTER_SRC}"
+    env["PYTHONPATH"] = f"{PROJECT_DIR}{os.pathsep}{ADAPTER_SRC}"
     res = subprocess.run(
         [sys.executable, str(probe)],
         cwd=str(PROJECT_DIR),

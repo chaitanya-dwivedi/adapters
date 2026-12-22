@@ -1,6 +1,7 @@
 # Lightweight agent container (`main`). Connects to the isolated `emulator`
-# sidecar over Compose networking (ADB server + gRPC only; no AVD, KVM,
-# private evaluation parameters, or scoring service live in this container).
+# sidecar over Compose networking (ADB server, non-secret RPC bridge, and CDP
+# only; no emulator gRPC tunnel, AVD, KVM, private evaluation parameters, or
+# scoring service live in this container).
 FROM --platform=linux/amd64 python:3.11-slim-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -12,7 +13,7 @@ ENV ANDROID_HOME=/opt/android
 ENV ANDROID_SDK_ROOT=/opt/android
 ENV PATH="$PATH:${ANDROID_HOME}/platform-tools"
 RUN mkdir -p "${ANDROID_HOME}" \
-    && curl -fsSL https://dl.google.com/android/repository/platform-tools-latest-linux.zip -o /tmp/platform-tools.zip \
+    && curl -fsSL https://dl.google.com/android/repository/platform-tools_r35.0.2-linux.zip -o /tmp/platform-tools.zip \
     && unzip -q /tmp/platform-tools.zip -d "${ANDROID_HOME}" \
     && rm -f /tmp/platform-tools.zip
 

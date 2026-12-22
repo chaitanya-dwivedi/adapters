@@ -9,10 +9,27 @@ import urllib.request
 from pathlib import Path
 
 BASE = "http://127.0.0.1:5000"
+DEFAULT_SCORE_TOKEN_PATH = "/var/run/aw/score.token"
 
 
-def call(path, method="GET", timeout=900):
-    req = urllib.request.Request(BASE + path, method=method, data=b"" if method == "POST" else None)
+def _read_score_token() -> str:
+    token_path = Path(os.environ.get("AW_SCORE_TOKEN_PATH", DEFAULT_SCORE_TOKEN_PATH))
+    try:
+        token = token_path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(f"missing score token at {token_path}: {exc}") from exc
+    if not token:
+        raise RuntimeError(f"empty score token at {token_path}")
+    return token
+
+
+def call(path, method="GET", timeout=900, headers=None):
+    req = urllib.request.Request(
+        BASE + path,
+        method=method,
+        data=b"" if method == "POST" else None,
+        headers=headers or {},
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, json.loads(r.read())
@@ -66,7 +83,13 @@ def main(argv=None) -> int:
         print("daemon never became ready", file=sys.stderr)
         return 2
 
-    code, body = call("/score", "POST")
+    try:
+        token = _read_score_token()
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    code, body = call("/score", "POST", headers={"Authorization": f"Bearer {token}"})
     valid = code == 200 and isinstance(body, dict) and not body.get("error")
     if not valid:
         if isinstance(body, dict) and body.get("error"):

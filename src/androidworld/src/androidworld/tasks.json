@@ -1032,7 +1032,7 @@
   "seed_index": 0,
   "params_pickle_b64": "gASVVAAAAAAAAAB9lCiMBGRhdGWUjA9PY3RvYmVyIDI4IDIwMjOUjAV0aXRsZZSMDkJpcnRoZGF5IHBhcnR5lIwEdGltZZSMBTE2OjE1lIwEc2VlZJSKBQlcJcsAdS4=",
   "params_repr": "{'date': 'October 28 2023', 'title': 'Birthday party', 'time': '16:15', 'seed': 3408223241}",
-  "goal": "Do I have any events October 28 2023 in Simple Calendar Pro? Answer with the titles only. If there are multiples titles, format your answer in a comma separated list.",
+  "goal": "Do I have any events October 28 in Simple Calendar Pro? Answer with the titles only. If there are multiples titles, format your answer in a comma separated list.",
   "complexity": 1.0,
   "app_names": [],
   "tags": []
@@ -1116,7 +1116,7 @@
   "seed_index": 0,
   "params_pickle_b64": "gASVaQAAAAAAAAB9lCiMCnN0YXJ0X3RpbWWUjAY0OjE1cG2UjARkYXRllIwPT2N0b2JlciAyMCAyMDIzlIwFdGl0bGWUjA1Db29raW5nIENsYXNzlIwIZHVyYXRpb26UjAMxIGiUjARzZWVklEpw+7EcdS4=",
   "params_repr": "{'start_time': '4:15pm', 'date': 'October 20 2023', 'title': 'Cooking Class', 'duration': '1 h', 'seed': 481426288}",
-  "goal": "Do I have any events between 4:15pm and 8pm October 20 2023 in Simple Calendar Pro? Answer with the titles only. If there are multiples titles, format your answer in a comma separated list.",
+  "goal": "Do I have any events between 4:15pm and 8pm Friday in Simple Calendar Pro? Answer with the titles only. If there are multiples titles, format your answer in a comma separated list.",
   "complexity": 1.0,
   "app_names": [],
   "tags": []
@@ -1129,7 +1129,7 @@
   "seed_index": 0,
   "params_pickle_b64": "gASVagAAAAAAAAB9lCiMBHRpbWWUjAcxMTowMGFtlIwEZGF0ZZSMD09jdG9iZXIgMjQgMjAyM5SMCGR1cmF0aW9ulIwKMjUgbWludXRlc5SMBXRpdGxllIwMVHJpdmlhIE5pZ2h0lIwEc2VlZJRKboqSXXUu",
   "params_repr": "{'time': '11:00am', 'date': 'October 24 2023', 'duration': '25 minutes', 'title': 'Trivia Night', 'seed': 1569884782}",
-  "goal": "What events do I have October 24 2023 in Simple Calendar Pro? Answer with the titles only. If there are multiple titles, format your answer as a comma separated list.",
+  "goal": "What events do I have October 24 in Simple Calendar Pro? Answer with the titles only. If there are multiple titles, format your answer as a comma separated list.",
   "complexity": 1.0,
   "app_names": [],
   "tags": []
@@ -1313,7 +1313,7 @@
   "seed_index": 0,
   "params_pickle_b64": "gASV9QAAAAAAAAB9lCiMBGRhdGWUjA5PY3RvYmVyIDEgMjAyM5SMCGNhdGVnb3J5lIwGc2tpaW5nlIwIZHVyYXRpb26UjAMxNTCUjAhkaXN0YW5jZZSMBDI1MDCUjApzdGFydF90aW1llIwHMTE6MDBhbZSMCWVsZXZhdGlvbpSMAzQwMJSMDWFjdGl2aXR5X25hbWWUjBRMYXBzIGFyb3VuZCB0aGUgbGFrZZSMFGFjdGl2aXR5X2Rlc2NyaXB0aW9ulIwrU2hvd2VkIHJlc2lsaWVuY2UgaW4gdGhlIGZhY2Ugb2YgYWR2ZXJzaXR5LpSMBHNlZWSUSlHvwWx1Lg==",
   "params_repr": "{'date': 'October 1 2023', 'category': 'skiing', 'duration': '150', 'distance': '2500', 'start_time': '11:00am', 'elevation': '400', 'activity_name': 'Laps around the lake', 'activity_description': 'Showed resilience in the face of adversity.', 'seed': 1824649041}",
-  "goal": "What activities did I do October 1 2023 in the OpenTracks app? Answer with the activity type only. If there are multiple types, format your answer in a comma separated list.",
+  "goal": "What activities did I do October 01 in the OpenTracks app? Answer with the activity type only. If there are multiple types, format your answer in a comma separated list.",
   "complexity": 2.0,
   "app_names": [],
   "tags": []
@@ -1352,7 +1352,7 @@
   "seed_index": 0,
   "params_pickle_b64": "gASVFgEAAAAAAAB9lCiMCnN0YXJ0X2RhdGWUjA5PY3RvYmVyIDkgMjAyM5SMCGVuZF9kYXRllIwPT2N0b2JlciAxMCAyMDIzlIwIY2F0ZWdvcnmUjAhrYXlha2luZ5SMCGR1cmF0aW9ulIwDMjQwlIwIZGlzdGFuY2WUjAQ0MDAwlIwKc3RhcnRfdGltZZSMBjU6MDBwbZSMCWVsZXZhdGlvbpSMAzYwMJSMDWFjdGl2aXR5X25hbWWUjBtNb3JlIHRpcmVkIHRoYW4gdXN1YWwgdG9kYXmUjBRhY3Rpdml0eV9kZXNjcmlwdGlvbpSMIUVtYnJhY2VkIHRoZSByYWluIGFuZCBnb3Qgc29ha2VkLpSMBHNlZWSUSpvcnSB1Lg==",
   "params_repr": "{'start_date': 'October 9 2023', 'end_date': 'October 10 2023', 'category': 'kayaking', 'duration': '240', 'distance': '4000', 'start_time': '5:00pm', 'elevation': '600', 'activity_name': 'More tired than usual today', 'activity_description': 'Embraced the rain and got soaked.', 'seed': 547216539}",
-  "goal": "What was the total distance covered for kayaking activities in the OpenTracks app from October 9 2023 to October 10 2023? Express your answer as a single number in meters rounded to the nearest integer.",
+  "goal": "What was the total distance covered for kayaking activities in the OpenTracks app from October 09 2023 to October 10 2023? Express your answer as a single number in meters rounded to the nearest integer.",
   "complexity": 2.2,
   "app_names": [],
   "tags": []
@@ -1638,7 +1638,7 @@
   "seed_index": 0,
   "params_pickle_b64": "gASVlgAAAAAAAAB9lCiMBXRpdGxllIwgUHJlcGFyZSBwcmVzZW50YXRpb24gZm9yIG1lZXRpbmeUjAppbXBvcnRhbmNllIwBMpSMBW5vdGVzlIwVRG91YmxlLWNoZWNrIGRldGFpbHMulIwEZGF0ZZSMD09jdG9iZXIgMTkgMjAyM5SMBHRpbWWUjAYyOjQ1YW2UjARzZWVklEqj4vRodS4=",
   "params_repr": "{'title': 'Prepare presentation for meeting', 'importance': '2', 'notes': 'Double-check details.', 'date': 'October 19 2023', 'time': '2:45am', 'seed': 1760879267}",
-  "goal": "What incomplete tasks do I have still have to do by October 19 2023 in Tasks app? Answer with the titles only. If there are multiples titles, format your answer in a comma separated list.",
+  "goal": "What incomplete tasks do I have still have to do by Thursday in Tasks app? Answer with the titles only. If there are multiples titles, format your answer in a comma separated list.",
   "complexity": 1.0,
   "app_names": [],
   "tags": []
