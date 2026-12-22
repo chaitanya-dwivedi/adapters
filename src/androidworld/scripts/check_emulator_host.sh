@@ -8,7 +8,7 @@ echo "== uname -m: $(uname -m)"
 echo "== /dev/kvm: $(ls -l /dev/kvm 2>&1)"
 echo "== cpu virt flags (vmx/svm count): $(grep -E -c '(vmx|svm)' /proc/cpuinfo 2>/dev/null || echo n/a)"
 [ "$(uname -m)" = "x86_64" ] || echo "WARN: not x86_64; the API-33 x86_64 system image will need emulation (too slow)."
-[ -e /dev/kvm ] || echo "WARN: no /dev/kvm; emulator would run with -accel off (very slow, likely boot timeouts)."
+[ -e /dev/kvm ] || echo "WARN: no /dev/kvm; boot.sh exits immediately unless ANDROIDWORLD_ALLOW_TCG=1 is explicitly set for slow software-emulation debugging."
 
 boot_pid=""
 _cleanup_boot_pid() {

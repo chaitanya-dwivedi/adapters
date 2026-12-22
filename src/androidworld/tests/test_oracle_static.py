@@ -382,6 +382,8 @@ def test_check_emulator_host_sh_async_boot_and_trap_guards() -> None:
     assert len(boot_lines) == 2
     assert all(ln == "/opt/aw/boot.sh &" for ln in boot_lines), f"Synchronous boot.sh call found: {boot_lines}"
     assert "local boot_pid" not in text, "local boot_pid goes out of scope before EXIT trap fires"
+    assert "would run with -accel off" not in text
+    assert "ANDROIDWORLD_ALLOW_TCG=1" in text
     assert text.count('kill -0 "$boot_pid"') >= 2
     assert text.count("trap ") >= 2
     assert "--entrypoint bash" in text

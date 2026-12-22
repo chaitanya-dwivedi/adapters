@@ -21,6 +21,8 @@ import pickle
 import random
 import shutil
 import sys
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -221,6 +223,36 @@ def summarize_results(
     }
 
 
+def _default_output_dir() -> Path:
+    """Return a fresh timestamped run directory so consecutive runs never collide."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return ADAPTER_DIR / "original_parity_runner" / "runs" / f"run_{stamp}_{uuid.uuid4().hex[:6]}"
+
+
+def _has_prior_run_artifacts(output_dir: Path) -> bool:
+    if not output_dir.is_dir():
+        return False
+    if (output_dir / "parity_summary.json").exists():
+        return True
+    return any(output_dir.glob("*.pkl.gz")) or any(output_dir.glob("*.pkl"))
+
+
+def _resolve_output_dir(output_dir: Path | None, *, resume: bool) -> Path:
+    """Resolve output directory and prevent accidental checkpoint reuse without --resume."""
+    if output_dir is None:
+        if resume:
+            raise SystemExit("--resume requires an explicit --output-dir.")
+        return _default_output_dir()
+    if output_dir.exists() and not output_dir.is_dir():
+        raise SystemExit(f"--output-dir exists and is not a directory: {output_dir}")
+    if _has_prior_run_artifacts(output_dir) and not resume:
+        raise SystemExit(
+            f"Output directory already contains prior run artifacts: {output_dir}. "
+            "Pass a fresh --output-dir or pass --resume explicitly to reuse checkpoints."
+        )
+    return output_dir
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run upstream AndroidWorld T3A on Harbor's fixed parity split."
@@ -262,7 +294,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=ADAPTER_DIR / "original_parity_runner" / "runs" / "latest",
+        default=None,
+        help="Directory for run checkpoints and parity_summary.json (defaults to a fresh timestamped directory).",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Explicitly resume from existing checkpoints inside --output-dir.",
     )
     parser.add_argument(
         "--dry-run",
@@ -270,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Validate task list, seeds, and LLM config without running emulator.",
     )
     args = parser.parse_args(argv)
+
+    output_dir = _resolve_output_dir(args.output_dir, resume=args.resume)
 
     entries = load_task_entries(
         args.tasks_json,
@@ -284,6 +324,7 @@ def main(argv: list[str] | None = None) -> int:
         summary = {
             "split": args.split,
             "model": args.model,
+            "output_dir": str(output_dir),
             "temperature": args.temperature,
             "max_tokens": args.max_tokens,
             "task_count": len(entries),
@@ -337,11 +378,11 @@ def main(argv: list[str] | None = None) -> int:
         agent.transition_pause = None
         agent.name = f"t3a_{args.model}"
 
-        args.output_dir.mkdir(parents=True, exist_ok=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
         episodes = suite_utils.run(
             suite,
             agent,
-            checkpointer=checkpointer_lib.IncrementalCheckpointer(str(args.output_dir)),
+            checkpointer=checkpointer_lib.IncrementalCheckpointer(str(output_dir)),
             demo_mode=False,
         )
     finally:
@@ -358,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
             "max_tokens": args.max_tokens,
         }
     )
-    summary_path = args.output_dir / "parity_summary.json"
+    summary_path = output_dir / "parity_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     mean_str = (
         f"{summary['mean_success_rate']:.4f}"

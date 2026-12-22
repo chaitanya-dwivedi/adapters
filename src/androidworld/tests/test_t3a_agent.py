@@ -1256,3 +1256,50 @@ def test_parity_runner_summarize_results_excludes_unscored_from_mean() -> None:
     assert all_unscored["scored_tasks"] == 0
     assert all_unscored["unscored_tasks"] == {"count": 2, "names": ["TaskA", "TaskB"]}
     assert all_unscored["mean_success_rate"] is None
+
+
+def test_parity_runner_fresh_output_dir_and_resume_guard(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1) Default --output-dir creates unique timestamped paths (never runs/latest)
+    #    and --dry-run creates no directory on disk.
+    out_dirs: list[Path] = []
+    for _ in range(2):
+        rc = run_parity.main(["--model", "gpt-4-turbo-2024-04-09", "--split", "parity", "--dry-run"])
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        od = Path(payload["output_dir"])
+        assert od.name != "latest"
+        assert od.name.startswith("run_")
+        assert not od.exists(), f"--dry-run must not create {od}"
+        out_dirs.append(od)
+    assert out_dirs[0] != out_dirs[1]
+
+    # 2) --resume without explicit --output-dir fails fast
+    with pytest.raises(SystemExit, match="--resume requires an explicit --output-dir"):
+        run_parity.main(["--model", "gpt-4-turbo-2024-04-09", "--resume", "--dry-run"])
+
+    # 3) Existing --output-dir with prior *.pkl.gz or parity_summary.json fails fast
+    #    without --resume, and succeeds when --resume is explicitly passed.
+    for artifact_name in ("TaskA_0.pkl.gz", "parity_summary.json"):
+        run_dir = tmp_path / f"dir_{artifact_name.replace('.', '_')}"
+        run_dir.mkdir()
+        (run_dir / artifact_name).write_text("prior", encoding="utf-8")
+
+        with pytest.raises(SystemExit, match="prior run artifacts"):
+            run_parity.main([
+                "--model", "gpt-4-turbo-2024-04-09",
+                "--output-dir", str(run_dir),
+                "--dry-run",
+            ])
+
+        rc = run_parity.main([
+            "--model", "gpt-4-turbo-2024-04-09",
+            "--output-dir", str(run_dir),
+            "--resume",
+            "--dry-run",
+        ])
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert Path(payload["output_dir"]) == run_dir
