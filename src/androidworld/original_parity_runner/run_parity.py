@@ -178,18 +178,20 @@ def summarize_results(
     """Summarize upstream ``suite_utils.run`` metadata against ``entries``."""
     by_name = {ep.get("task_template"): ep for ep in episodes}
     per_task = []
-    scores = []
+    scored_values: list[float] = []
+    unscored_names: list[str] = []
     for entry in entries:
         name = entry["name"]
         ep = by_name.get(name, {})
         raw_score = ep.get("is_successful")
         if raw_score is None or (isinstance(raw_score, float) and math.isnan(raw_score)):
-            score = 0.0
+            score: float | None = None
             scored = False
+            unscored_names.append(name)
         else:
             score = float(raw_score)
             scored = True
-        scores.append(score)
+            scored_values.append(score)
         per_task.append(
             {
                 "name": name,
@@ -206,10 +208,14 @@ def summarize_results(
             }
         )
 
-    mean = sum(scores) / len(scores) if scores else 0.0
+    mean = (sum(scored_values) / len(scored_values)) if scored_values else None
     return {
         "total_tasks": len(entries),
-        "scored_tasks": sum(1 for item in per_task if item["scored"]),
+        "scored_tasks": len(scored_values),
+        "unscored_tasks": {
+            "count": len(unscored_names),
+            "names": unscored_names,
+        },
         "mean_success_rate": mean,
         "tasks": per_task,
     }
@@ -354,9 +360,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     summary_path = args.output_dir / "parity_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    mean_str = (
+        f"{summary['mean_success_rate']:.4f}"
+        if summary["mean_success_rate"] is not None
+        else "n/a"
+    )
     print(
-        f"Completed {summary['scored_tasks']}/{summary['total_tasks']} tasks; "
-        f"mean_success_rate={summary['mean_success_rate']:.4f}; "
+        f"Completed {summary['scored_tasks']}/{summary['total_tasks']} tasks "
+        f"(unscored={summary['unscored_tasks']['count']}); "
+        f"mean_success_rate={mean_str}; "
         f"wrote {summary_path}"
     )
     return 0

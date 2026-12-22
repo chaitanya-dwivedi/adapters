@@ -25,7 +25,7 @@ A functional Android environment + benchmark for autonomous agents from Google R
 - Scenario 3 Parity Agent = `T3AAgent` (`import_path: androidworld.agents:T3AAgent` under `src/androidworld/agents/`), porting upstream `T3A` prompts, accessibility-tree observation formatting, and JSON action execution over `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` with pinned dated models.
 - `--split full|parity`.
 
-## Oracle coverage (important)
+### Oracle coverage (important)
 
 Upstream ships **no oracle/reference solutions**. This adapter provides a deterministic oracle for **all 116 tasks**, in three kinds (method is recorded in each task's `task.toml` tags `oracle-<method>` / `oracle-kind-<kind>`):
 
@@ -64,13 +64,6 @@ androidworld/
 │       ├── test.sh                 # strict entrypoint (`set -euo pipefail`, no pre-written reward)
 │       └── grade.py                # validates collected score.json and grades IR /workspace/answer.txt
 ```
-
-## Installation / Prerequisites
-
-- Generation: `uv` + Python 3.12 only.
-- Running Harbor `linux/amd64` containers: **Linux `x86_64` host with `/dev/kvm`** (Docker via `environment/docker-compose.yaml`). Note that Daytona Firecracker microVMs lack `/dev/kvm` and cap disk at 10 GB, and hosts without KVM cannot run the `x86_64` emulator at usable speed. Preflight: `scripts/check_emulator_host.sh [task-dir]`.
-- Resources per task: ~4 CPU, 8 GB RAM, 30 GB disk. First boot installs the benchmark apps (downloads APKs) and is slow.
-- Requires **Harbor `>= 0.30.0`** for `environment_mode = "separate"`, `[[verifier.collect]]` sidecar hooks, and sidecar artifact collection (`harbor lint` passes with `0` findings).
 
 ## Run Evaluation / Harness
 
@@ -127,13 +120,20 @@ cd src/androidworld
 
 - **Verified live vs. containerized parity**: All **116/116** deterministic oracles have been verified live on Pixel 6 API-33 (`arm64-v8a` HVF), and offline unit/isolation tests plus `harbor lint` (Harbor `>= 0.30.0`, `0` findings) pass. Running full Harbor `linux/amd64` container parity still requires a Linux `x86_64` host with `/dev/kvm` (Daytona Firecracker microVMs lack `/dev/kvm` and cap disk at 10 GB).
 - **Parity subset sampling**: The current 35-task `--split parity` subset selects up to 2 tasks per family (`16×2 + 3×1 = 35`: 3 single-task families) rather than sampling proportionally to family size (e.g., 25 information-retrieval and 16 `system` tasks each receive 2/35 slots). We are open to switching to proportional sampling before running Harbor-side KVM parity if maintainers prefer.
-- **`max_steps` termination semantics (`suite_utils.py:261` vs Harbor)**: Upstream `suite_utils.py:261` zeroes reward if `T3A` hits `max_steps` without emitting a `status` action (confirmed in 3 of 105 saved original-side trials). In Harbor, the sidecar verifier evaluates `task.is_successful(env)` directly so CLI agents (`claude-code`, `codex`) and `-a oracle` work without needing to emit an upstream `status` action.
+- **`max_steps` termination semantics (`suite_utils.py:261` vs Harbor)**: Upstream `suite_utils.py:261` zeroes reward if `T3A` hits `max_steps` without emitting a `status` action — in our 3×35 saved original-side runs, **32 of 105** trials (`9 + 12 + 11`; 30.5%) reached `step_budget` without emitting `status` (including 3 trials that completed task actions or emitted the exact expected answer on the final step and were zeroed to `0.0`, e.g., Run 2 `SimpleCalendarEventOnDateAtTime`). In Harbor, the sidecar verifier evaluates `task.is_successful(env)` directly so CLI agents (`claude-code`, `codex`) and `-a oracle` work without needing to emit an upstream `status` action.
 - **Container & AVD hardening**: Both `environment/Dockerfile` and `environment/emulator/Dockerfile` pin the exact same `platform-tools_r35.0.2-linux.zip` release. `environment/emulator/Dockerfile` sets `hw.keyboard = yes` in AVD `config.ini` (required for `monkey` during upstream `setup_apps`) and `ENV GRPC_VERBOSITY=ERROR GRPC_ENABLE_FORK_SUPPORT=0 GLOG_minloglevel=2` (prevents `grpcio` fork warnings from corrupting `adb_controller` `stdout`); `boot.sh` exports the same env vars, disables Play Protect adb verification (`package_verifier_enable 0`, `verifier_verify_adb_installs 0`), and execs `daemon.py` directly as PID 1 so boot or initialization errors exit the container non-zero immediately.
 - `RecipeDeleteMultipleRecipesWithConstraint`: upstream's seed-index-0 instance is degenerate (nothing to delete), so the exporter uses seed index 1.
 - Information-retrieval answers are comma-split by upstream's checker, so ground-truth strings that contain commas may not be satisfiable by anyone (including this oracle).
 - Date/time is frozen to Oct 2023 by upstream setup; tasks derived from "now" at export time (e.g. `MarkorCreateFolder` folder name) are frozen in `tasks.json`. For information-retrieval tasks, `scripts/export_tasks.py` exports the deterministic post-`initialize_task` goal (matching upstream date rewording) while keeping raw pre-init params in `params_pickle_b64`.
 - App APKs, OsmAnd map data (`Liechtenstein_europe.obf`), and `accessibility_forwarder.apk` are pre-fetched into `/tmp/android_world/app_data/` at Docker build time (`environment/emulator/Dockerfile`), so first-boot `setup_apps` installs locally without runtime HTTPS downloads.
 - Each generated task includes `environment/docker-compose.yaml` (running an isolated `emulator` sidecar requiring `/dev/kvm` with a `/ready` `healthcheck`, plus a lightweight `main` agent container talking to the sidecar via the non-secret `5002` RPC bridge, `5037` ADB, and `9222` CDP tunnels; emulator gRPC `8554` is never tunneled to `main`, and `POST /score` on `127.0.0.1:5000` is bearer-token authenticated via `/var/run/aw/score.token`). Because Compose mounts `devices: [/dev/kvm]`, running `ANDROIDWORLD_ALLOW_TCG=1` software-emulation debugging requires removing `devices: [/dev/kvm]` from `docker-compose.yaml` and passing `ANDROIDWORLD_ALLOW_TCG=1` explicitly.
+
+## Installation / Prerequisites
+
+- Generation: `uv` + Python 3.12 only.
+- Running Harbor `linux/amd64` containers: **Linux `x86_64` host with `/dev/kvm`** (Docker via `environment/docker-compose.yaml`). Note that Daytona Firecracker microVMs lack `/dev/kvm` and cap disk at 10 GB, and hosts without KVM cannot run the `x86_64` emulator at usable speed. Preflight: `scripts/check_emulator_host.sh [task-dir]`.
+- Resources per task: ~4 CPU, 8 GB RAM, 30 GB disk. First boot installs the pre-cached benchmark apps onto the fresh AVD and is slow.
+- Requires **Harbor `>= 0.30.0`** for `environment_mode = "separate"`, `[[verifier.collect]]` sidecar hooks, and sidecar artifact collection (`harbor lint` passes with `0` findings).
 
 ## Troubleshooting
 

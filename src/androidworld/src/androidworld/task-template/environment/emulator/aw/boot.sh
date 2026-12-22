@@ -53,9 +53,14 @@ done < <(adb devices | awk '/^emulator-/{print $1}')
 
 nohup emulator @"${EMULATOR_NAME}" -no-window -no-snapshot -no-boot-anim -noaudio -no-metrics \
     -memory 4096 $ACCEL -gpu swiftshader_indirect -grpc 8554 </dev/null > /logs/aw/emulator.log 2>&1 9>&- &
+EMU_PID=$!
 
 booted=0
 for i in $(seq 1 150); do
+  if ! kill -0 "$EMU_PID" 2>/dev/null; then
+    log "ERROR: emulator process ($EMU_PID) exited unexpectedly before boot completed"
+    exit 1
+  fi
   if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" = "1" ]; then
     booted=1
     break
@@ -69,7 +74,7 @@ fi
 log "emulator boot_completed=1; restarting adbd as root"
 
 adb root >> /logs/aw/boot.log 2>&1 || true
-adb wait-for-device
+timeout 60 adb wait-for-device
 for i in $(seq 1 30); do
   if adb shell true >/dev/null 2>&1; then break; fi
   sleep 1

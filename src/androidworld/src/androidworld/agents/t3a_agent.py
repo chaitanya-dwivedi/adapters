@@ -148,7 +148,7 @@ class T3AAgent(BaseAgent):
             f"--port {port} --method GET --endpoint /health >/dev/null 2>&1; then "
             f"mkdir -p /logs/aw && "
             f"nohup python3 {shlex.quote(CONTAINER_BRIDGE_PATH)} serve --port {port} "
-            "> /logs/aw/t3a_bridge.log 2>&1 & "
+            "</dev/null > /logs/aw/t3a_bridge.log 2>&1 & "
             "for i in $(seq 1 30); do "
             f"python3 {shlex.quote(CONTAINER_BRIDGE_PATH)} call "
             f"--port {port} --method GET --endpoint /health >/dev/null 2>&1 && break; "

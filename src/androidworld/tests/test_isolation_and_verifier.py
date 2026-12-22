@@ -739,6 +739,33 @@ def test_tasks_json_post_init_ir_goals() -> None:
     )
 
 
+def test_readme_section_order_and_adapter_metadata_schema() -> None:
+    readme = (PROJECT_DIR / "README.md").read_text(encoding="utf-8")
+    h2_headings = [line.strip() for line in readme.splitlines() if line.startswith("## ")]
+    assert h2_headings == [
+        "## Overview",
+        "## What is AndroidWorld?",
+        "## Adapter Features",
+        "## Generated Task Structure",
+        "## Run Evaluation / Harness",
+        "## Usage: Create Task Directories",
+        "## Comparison with Original Benchmark (Parity)",
+        "## Notes & Caveats",
+        "## Installation / Prerequisites",
+        "## Troubleshooting",
+        "## Citation",
+        "## Authors & Contributions",
+    ]
+    assert "### Oracle coverage (important)" in readme
+    assert "(downloads APKs)" not in readme
+    assert "32 of 105" in readme
+
+    meta = json.loads((PROJECT_DIR / "adapter_metadata.json").read_text(encoding="utf-8"))
+    assert meta[0]["original_benchmark"][0]["harness"] == "agent"
+    assert meta[0]["harbor_adapter"][0]["added_agents"] == ["t3a-agent@0.1.0"]
+    assert meta[0]["harbor_adapter"][0]["parity_unmatching_agents"] == []
+
+
 def test_daemon_port_5002_bridge_isolation_and_env_bridge_remote_proxy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

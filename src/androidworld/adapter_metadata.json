@@ -8,7 +8,7 @@
       {
         "split": "test",
         "size": 116,
-        "harness": "android_world (M3A/T3A agents, Python env API)",
+        "harness": "agent",
         "supported_agents": [
           "M3A",
           "T3A",
@@ -25,9 +25,11 @@
         "parity_benchmark_size": null,
         "parity_sampling_rate": null,
         "registry_benchmark_size": null,
-        "added_agents": [],
+        "added_agents": [
+          "t3a-agent@0.1.0"
+        ],
         "parity_matching_agents": [],
-        "parity_unmatching_agents": null,
+        "parity_unmatching_agents": [],
         "parity_costs": null,
         "notes": "All 116 tasks have deterministic oracles (76 injection, 25 computed, 15 ui-script); 35-task --split parity proposed; Scenario 3 T3AAgent implemented; emulator requires x86_64 KVM host (Daytona lacks /dev/kvm)."
       }

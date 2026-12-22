@@ -238,9 +238,11 @@ def test_boot_sh_syntax_and_hardening_guards() -> None:
     assert "TCP-LISTEN:19222,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:9222" in text
     assert "5000" not in text.split("\n", 8)[-1]
     assert "adb root" in text
-    assert "adb wait-for-device" in text
-    assert text.index("adb root") < text.index("adb wait-for-device")
-    assert text.index("adb wait-for-device") < text.index("settings put global")
+    assert "timeout 60 adb wait-for-device" in text
+    assert text.index("adb root") < text.index("timeout 60 adb wait-for-device")
+    assert text.index("timeout 60 adb wait-for-device") < text.index("settings put global")
+    assert "EMU_PID=$!" in text
+    assert 'kill -0 "$EMU_PID"' in text
     assert 'if [ "$booted" != "1" ]' in text
     assert "ANDROID_I_WANT_MY_TCG=yes" in text
     assert "-no-metrics" in text
@@ -259,6 +261,7 @@ def test_boot_sh_executes_wait_for_device_after_adb_root_with_mock_binaries(tmp_
     logs_dir = tmp_path / "logs_aw"
     run_dir = tmp_path / "var_run_aw"
     adb_pid_file = tmp_path / "aw_adb_server.pid"
+    emu_pid_file = tmp_path / "aw_emu.pid"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     call_log = tmp_path / "adb_calls.log"
@@ -266,7 +269,7 @@ def test_boot_sh_executes_wait_for_device_after_adb_root_with_mock_binaries(tmp_
     daemon_py = tmp_path / "daemon.py"
     daemon_py.write_text("import time; time.sleep(0.05)\n", encoding="utf-8")
 
-    # Fake adb, emulator, pgrep, flock, socat
+    # Fake adb, emulator, pgrep, flock, socat, timeout
     adb_script = bin_dir / "adb"
     adb_script.write_text(
         f"""#!/bin/bash
@@ -285,14 +288,19 @@ esac
         encoding="utf-8",
     )
     emu_script = bin_dir / "emulator"
-    emu_script.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    emu_script.write_text(
+        f'#!/bin/bash\necho $$ > "{emu_pid_file}"\nexec sleep 30\n',
+        encoding="utf-8",
+    )
     pgrep_script = bin_dir / "pgrep"
     pgrep_script.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
     flock_script = bin_dir / "flock"
     flock_script.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
     socat_script = bin_dir / "socat"
     socat_script.write_text(f'#!/bin/bash\necho "$*" >> "{socat_log}"\nexit 0\n', encoding="utf-8")
-    for p in (adb_script, emu_script, pgrep_script, flock_script, socat_script):
+    timeout_script = bin_dir / "timeout"
+    timeout_script.write_text('#!/bin/bash\nshift\nexec "$@"\n', encoding="utf-8")
+    for p in (adb_script, emu_script, pgrep_script, flock_script, socat_script, timeout_script):
         p.chmod(0o755)
 
     patched_boot = tmp_path / "boot_test.sh"
@@ -338,12 +346,54 @@ esac
         socat_text = socat_log.read_text(encoding="utf-8")
         assert "18554" not in socat_text
         assert "TCP-LISTEN:19222,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:9222" in socat_text
+
+        # Early emulator crash must fail fast instead of looping 600s
+        emu_script.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+        emu_script.chmod(0o755)
+        adb_script.write_text(
+            f'#!/bin/bash\ncase "$1" in devices) echo "List of devices attached";; *) exit 1;; esac\n',
+            encoding="utf-8",
+        )
+        adb_script.chmod(0o755)
+        t0 = time.monotonic()
+        res_crash = subprocess.run(["bash", str(patched_boot)], env=env, capture_output=True, text=True, check=False)
+        elapsed = time.monotonic() - t0
+        assert res_crash.returncode == 1
+        assert elapsed < 10.0, f"boot.sh did not fail fast on emulator crash ({elapsed:.1f}s)"
+        assert "exited unexpectedly before boot completed" in (logs_dir / "boot.log").read_text(encoding="utf-8")
     finally:
-        if adb_pid_file.is_file():
-            try:
-                os.kill(int(adb_pid_file.read_text(encoding="utf-8").strip()), signal.SIGTERM)
-            except (ProcessLookupError, ValueError):
-                pass
+        for pid_file in (adb_pid_file, emu_pid_file):
+            if pid_file.is_file():
+                try:
+                    os.kill(int(pid_file.read_text(encoding="utf-8").strip()), signal.SIGTERM)
+                except (ProcessLookupError, ValueError):
+                    pass
+
+
+def test_check_emulator_host_sh_async_boot_and_trap_guards() -> None:
+    check_sh = PROJECT_DIR / "scripts" / "check_emulator_host.sh"
+    assert check_sh.is_file()
+    res = subprocess.run(["bash", "-n", str(check_sh)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+    text = check_sh.read_text(encoding="utf-8")
+    # Every invocation of /opt/aw/boot.sh (excluding the `-x` check) must be backgrounded (`&`)
+    boot_lines = [ln.strip() for ln in text.splitlines() if "/opt/aw/boot.sh" in ln and "[ -x /opt/aw/boot.sh ]" not in ln]
+    assert len(boot_lines) == 2
+    assert all(ln == "/opt/aw/boot.sh &" for ln in boot_lines), f"Synchronous boot.sh call found: {boot_lines}"
+    assert "local boot_pid" not in text, "local boot_pid goes out of scope before EXIT trap fires"
+    assert text.count('kill -0 "$boot_pid"') >= 2
+    assert text.count("trap ") >= 2
+    assert "--entrypoint bash" in text
+
+    # Also validate the inner `docker run ... -c '...'` snippet with `bash -n`
+    marker = "aw-preflight -c '\n"
+    assert marker in text
+    inner = text.split(marker, 1)[1]
+    assert inner.rstrip().endswith("'")
+    inner_script = inner.rstrip()[:-1].replace("'\\''", "'")
+    res_inner = subprocess.run(["bash", "-n"], input=inner_script, capture_output=True, text=True, check=False)
+    assert res_inner.returncode == 0, f"Inner docker run script failed bash -n:\n{res_inner.stderr}"
 
 
 def test_docker_compose_yaml_passes_kvm_and_healthcheck() -> None:

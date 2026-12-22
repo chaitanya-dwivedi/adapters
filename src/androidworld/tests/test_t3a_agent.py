@@ -799,6 +799,7 @@ def test_t3a_agent_and_upstream_t3a_produce_identical_prompts_and_actions(
         ctx = AgentContext()
         await hb_agent.setup(hb_env)  # type: ignore[arg-type]
         assert any("/opt/aw/wait_for_emulator.sh" in cmd for cmd in hb_env.exec_commands)
+        assert any("</dev/null > /logs/aw/t3a_bridge.log 2>&1 &" in cmd for cmd in hb_env.exec_commands)
         assert not any("/opt/aw/boot.sh" in cmd or "/opt/aw/client.py" in cmd for cmd in hb_env.exec_commands)
         await hb_agent.run("Wrapper instruction ignored in favor of task_spec goal", hb_env, ctx)  # type: ignore[arg-type]
         assert all(e is None for e in hb_env.exec_envs), "extra_env must not be passed to environment.exec()"
@@ -1221,3 +1222,37 @@ def test_parity_runner_dry_run_cli(capsys: pytest.CaptureFixture[str]) -> None:
         assert all(
             t["step_budget"] == allocate_step_budget(t["complexity"]) for t in out["tasks"]
         )
+
+
+def test_parity_runner_summarize_results_excludes_unscored_from_mean() -> None:
+    entries = [
+        {"name": "TaskA", "family": "f1", "seed": 1, "seed_index": 0, "complexity": 1.0},
+        {"name": "TaskB", "family": "f1", "seed": 2, "seed_index": 0, "complexity": 1.0},
+        {"name": "TaskC", "family": "f2", "seed": 3, "seed_index": 0, "complexity": 2.0},
+        {"name": "TaskD", "family": "f2", "seed": 4, "seed_index": 0, "complexity": 2.0},
+    ]
+    episodes = [
+        {"task_template": "TaskA", "is_successful": 1.0},
+        {"task_template": "TaskB", "is_successful": 0.0},
+        {"task_template": "TaskC", "is_successful": None, "exception_info": "infra crash"},
+        {"task_template": "TaskD", "is_successful": float("nan"), "exception_info": "adb timeout"},
+    ]
+    summary = run_parity.summarize_results(entries, episodes)
+    assert summary["total_tasks"] == 4
+    assert summary["scored_tasks"] == 2
+    assert summary["unscored_tasks"] == {"count": 2, "names": ["TaskC", "TaskD"]}
+    assert summary["mean_success_rate"] == pytest.approx(0.5)
+    by_name = {t["name"]: t for t in summary["tasks"]}
+    assert by_name["TaskA"]["scored"] is True and by_name["TaskA"]["score"] == 1.0
+    assert by_name["TaskB"]["scored"] is True and by_name["TaskB"]["score"] == 0.0
+    assert by_name["TaskC"]["scored"] is False and by_name["TaskC"]["score"] is None
+    assert by_name["TaskD"]["scored"] is False and by_name["TaskD"]["score"] is None
+
+    # All-unscored case returns mean_success_rate = None
+    all_unscored = run_parity.summarize_results(
+        entries[:2],
+        [{"task_template": "TaskA", "is_successful": float("nan")}],
+    )
+    assert all_unscored["scored_tasks"] == 0
+    assert all_unscored["unscored_tasks"] == {"count": 2, "names": ["TaskA", "TaskB"]}
+    assert all_unscored["mean_success_rate"] is None
